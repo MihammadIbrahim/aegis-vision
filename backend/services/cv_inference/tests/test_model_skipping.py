@@ -71,7 +71,8 @@ def run(gated: GatedDetector, watcher: StaticWatcher, frames: int = 3) -> list[s
 
 
 def test_the_modules_each_model_serves() -> None:
-    assert modules_served(SpyDetector("p", ("person",))) == {"human_detection", "person_reid"}
+    # Persons feed human detection, Re-ID crops and (decision D-030) Known / Unknown recognition.
+    assert modules_served(SpyDetector("p", ("person",))) == {"human_detection", "person_reid", "face_recognition"}
     assert modules_served(SpyDetector("w", ("pistol",))) == {"weapon_detection"}
     assert modules_served(SpyDetector("f", ("fight_violence",))) == {"fight_detection"}
 

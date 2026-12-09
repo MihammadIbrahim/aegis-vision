@@ -9,6 +9,7 @@ import { formatDateTime } from "../../../lib/format";
 import { incidents } from "../../incidents/api";
 import { parseTags, TagsField, tagsProblem } from "../../video/components/EvidenceFields";
 import { LIMITATION_TEXT, personSearch, type Candidate, type Review } from "../api";
+import { CameraIdLabel } from "../../cameras/components/CameraIdLabel";
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -43,6 +44,7 @@ function ResultCard({ c, onChanged }: { c: Candidate; onChanged: () => void }) {
         {c.camera_name}
         {c.location ? ` · ${c.location}` : ""}
       </span>
+      <CameraIdLabel code={c.camera_code} id={c.camera_id} />
       <span className="muted small">{formatDateTime(c.observed_at)}</span>
       <span className="row small">
         <StatusBadge status={c.review} />
@@ -180,7 +182,7 @@ export function SearchDetailPage() {
               <ul className="plain stack small">
                 {s.limitations.map((x, n) => (
                   <li key={`${x.camera_name}-${x.issue}-${n}`}>
-                    <strong>{x.camera_name}</strong>: {LIMITATION_TEXT[x.issue]}
+                    <strong>{x.camera_name}</strong> <CameraIdLabel code={x.camera_code} id={x.camera_id} />: {LIMITATION_TEXT[x.issue]}
                   </li>
                 ))}
               </ul>

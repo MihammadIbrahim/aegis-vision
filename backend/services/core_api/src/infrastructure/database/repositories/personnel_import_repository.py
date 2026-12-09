@@ -43,6 +43,7 @@ _UPDATABLE = {
     "confirmed_at",
     "rolled_back_by",
     "rolled_back_at",
+    "picture_count",
 }
 _USER_COLUMNS = {"validated_by", "confirmed_by", "rolled_back_by"}
 
@@ -75,6 +76,7 @@ def _batch(row: Any) -> ImportBatch:
         confirmed_at=row.confirmed_at,
         rolled_back_by_name=row.rolled_back_by_name,
         rolled_back_at=row.rolled_back_at,
+        picture_count=row.picture_count,
     )
 
 
@@ -93,8 +95,9 @@ class SqlPersonnelImportRepository:
     async def add_batch(self, batch_id: UUID, values: dict[str, Any], actor_id: UUID) -> None:
         await self._run(
             "INSERT INTO personnel_import_batches (id, organization_id, campus_id, original_filename, file_format, "
-            "file_size, file_sha256, sheet_name, header_row, headers, uploaded_by) VALUES (:id, :org, :campus, "
-            ":filename, :format, :size, :sha, :sheet, :header_row, CAST(:headers AS jsonb), :actor)",
+            "file_size, file_sha256, sheet_name, header_row, headers, uploaded_by, picture_count) VALUES (:id, "
+            ":org, :campus, :filename, :format, :size, :sha, :sheet, :header_row, CAST(:headers AS jsonb), :actor, "
+            ":pictures)",
             {
                 "id": batch_id,
                 "filename": values["original_filename"],
@@ -105,6 +108,7 @@ class SqlPersonnelImportRepository:
                 "header_row": values["header_row"],
                 "headers": json.dumps(values["headers"]),
                 "actor": actor_id,
+                "pictures": values.get("picture_count"),
             },
         )
 

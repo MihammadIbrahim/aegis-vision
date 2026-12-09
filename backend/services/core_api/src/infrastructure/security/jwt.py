@@ -138,3 +138,48 @@ def access_token_expires_at(token: str, *, secret: str, algorithm: str, audience
     except jwt.PyJWTError as exc:
         raise AuthenticationFailed("Invalid or expired token.") from exc
     return datetime.fromtimestamp(int(claims["exp"]), UTC)
+
+
+# --- Personnel page unlock (decision D-030) ----------------------------------------------------------------------
+
+PERSONNEL_UNLOCK_AUDIENCE = "personnel-unlock"
+_UNLOCK = "personnel_unlock"
+
+
+def create_personnel_unlock_token(
+    user_id: UUID, *, secret: str, algorithm: str, expires_minutes: int, now: datetime | None = None
+) -> str:
+    """A short-lived grant, issued after the Organization Admin re-entered the password, that the Personnel routes
+    require next to the access token. Its own audience and type: it is never accepted as an access token."""
+    issued_at = now or datetime.now(UTC)
+    claims: dict[str, Any] = {
+        "sub": str(user_id),
+        "type": _UNLOCK,
+        "aud": PERSONNEL_UNLOCK_AUDIENCE,
+        "iat": issued_at,
+        "iat_us": int(issued_at.timestamp() * 1_000_000),
+        "exp": issued_at + timedelta(minutes=expires_minutes),
+    }
+    return jwt.encode(claims, secret, algorithm=algorithm)
+
+
+def decode_personnel_unlock_token(token: str, *, secret: str, algorithm: str) -> tuple[UUID, datetime, datetime]:
+    """(user ID, issued at, expires at) of a valid unlock grant; AuthenticationFailed otherwise."""
+    try:
+        claims = jwt.decode(
+            token,
+            secret,
+            algorithms=[algorithm],
+            audience=PERSONNEL_UNLOCK_AUDIENCE,
+            options={"require": ["exp", "iat", "sub", "aud"]},
+        )
+        if claims.get("type") != _UNLOCK:
+            raise AuthenticationFailed("Invalid unlock.")
+        issued = (
+            datetime.fromtimestamp(claims["iat_us"] / 1_000_000, UTC)
+            if isinstance(claims.get("iat_us"), int)
+            else datetime.fromtimestamp(int(claims["iat"]), UTC)
+        )
+        return UUID(claims["sub"]), issued, datetime.fromtimestamp(int(claims["exp"]), UTC)
+    except (jwt.PyJWTError, ValueError, TypeError) as exc:
+        raise AuthenticationFailed("Invalid unlock.") from exc

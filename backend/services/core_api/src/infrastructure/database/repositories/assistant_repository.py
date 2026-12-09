@@ -114,6 +114,8 @@ class MessageRow:
     provider: str | None
     model_name: str | None
     created_at: datetime
+    user_feedback: str | None = None  # UP / DOWN on an assistant answer (decision D-032)
+    feedback_at: datetime | None = None
 
 
 def _json(value: Any) -> Any:
@@ -144,7 +146,7 @@ class _Base:
 _SESSION_COLUMNS = """s.id, s.title, s.context_incident_id, i.number AS incident_number, s.created_at, s.updated_at,
        s.last_active_at, (SELECT count(*) FROM ai_chat_messages m WHERE m.session_id = s.id) AS message_count"""
 _MESSAGE_COLUMNS = """m.id, m.session_id, m.role, m.content, m.citations, m.tool_calls, m.blocks,
-       m.insufficient_evidence, m.provider, m.model_name, m.created_at"""
+       m.insufficient_evidence, m.provider, m.model_name, m.created_at, m.user_feedback, m.feedback_at"""
 
 
 def _session(row: Any) -> SessionRow:
@@ -173,6 +175,8 @@ def _message(row: Any) -> MessageRow:
         row.provider,
         row.model_name,
         row.created_at,
+        row.user_feedback,
+        row.feedback_at,
     )
 
 
@@ -276,6 +280,25 @@ class SqlAssistantRepository(_Base):
         row = await self._one(f"SELECT {_MESSAGE_COLUMNS} FROM ai_chat_messages m WHERE m.id = :id", id=message_id)
         return _message(row)
 
+    async def set_feedback(self, message_id: UUID, feedback: str | None) -> MessageRow | None:
+        """Thumbs on one of the caller's own assistant answers (decision D-032). Row-Level Security limits the
+        update to the owner's session; the app role may change only these two columns."""
+        rows = await self._rows(
+            """UPDATE ai_chat_messages m
+                  SET user_feedback = CAST(:feedback AS text),
+                      feedback_at = CASE WHEN CAST(:feedback AS text) IS NULL THEN NULL ELSE now() END
+                WHERE m.id = :id AND m.role = 'ASSISTANT'
+                  AND EXISTS (SELECT 1 FROM ai_chat_sessions s WHERE s.id = m.session_id AND s.user_id = :user)
+            RETURNING m.id""",
+            id=message_id,
+            feedback=feedback,
+            user=self._actor.id,
+        )
+        if not rows:
+            return None
+        row = await self._one(f"SELECT {_MESSAGE_COLUMNS} FROM ai_chat_messages m WHERE m.id = :id", id=message_id)
+        return None if row is None else _message(row)
+
     async def messages(self, session_id: UUID, limit: int = 400) -> list[MessageRow]:
         rows = await self._rows(
             f"""SELECT {_MESSAGE_COLUMNS} FROM ai_chat_messages m WHERE m.session_id = :session
@@ -367,7 +390,7 @@ def _loc(alias: str, location: dict[str, Any] | None, column_prefix: str = "") -
     return f" AND {alias}.{column_prefix}{column} = :loc", {"loc": UUID(location["id"])}
 
 
-_CAMERA_PLACE = """(SELECT c.id, c.display_name, c.organization_id, c.campus_id,
+_CAMERA_PLACE = """(SELECT c.id, c.display_name, c.camera_code, c.organization_id, c.campus_id,
                            COALESCE(c.building_id, f.building_id, ar.building_id) AS building_id,
                            COALESCE(c.floor_id, ar.floor_id) AS floor_id, c.area_id,
                            concat_ws(' › ', b.name, f.name, ar.name) AS place
@@ -637,7 +660,7 @@ class SqlAssistantTools(_Base):
         since, until = _period(args)
         loc, params = _loc("p", args.get("location"))
         cameras = await self._rows(
-            f"""SELECT p.id, p.display_name, p.place, COALESCE(s.state, 'UNKNOWN') AS state
+            f"""SELECT p.id, p.display_name, p.camera_code, p.place, COALESCE(s.state, 'UNKNOWN') AS state
                   FROM {_CAMERA_PLACE} p LEFT JOIN camera_status s ON s.camera_id = p.id
                  WHERE p.organization_id = :org AND p.campus_id = :campus{loc} ORDER BY p.display_name""",
             **params,
@@ -678,6 +701,7 @@ class SqlAssistantTools(_Base):
                 {
                     "id": str(cam.id),
                     "name": cam.display_name,
+                    "camera_code": cam.camera_code,
                     "location": cam.place or None,
                     "offline_events": count,
                     "offline_seconds": round(offline, 1),
@@ -686,7 +710,7 @@ class SqlAssistantTools(_Base):
             )
         items.sort(key=lambda x: (-x["offline_events"], -x["offline_seconds"], x["name"]))
         affected = [x for x in items if x["offline_events"] or x["offline_seconds"]]
-        citations = [Citation.of("CAMERA", x["id"], x["name"]) for x in affected[:5]]
+        citations = [Citation.of("CAMERA", x["id"], x["name"], x["camera_code"]) for x in affected[:5]]
         return {"items": items[:50], "cameras_total": len(items)}, citations, len(affected)
 
     # --- 3. Case investigation ---
@@ -927,7 +951,8 @@ class SqlAssistantTools(_Base):
             building=building,
         )
         observations = await self._rows(
-            """SELECT o.id, o.camera_id, o.camera_name, o.observed_at, o.building_name, o.floor_name, o.area_name
+            """SELECT o.id, o.camera_id, o.camera_name, o.observed_at, o.building_name, o.floor_name, o.area_name,
+                      app_camera_code_at(o.camera_id, o.observed_at) AS camera_code
                  FROM reid_observations o WHERE o.organization_id = :org AND o.campus_id = :campus
                   AND o.observed_at BETWEEN :since AND :until
                   AND (CAST(:whole AS boolean) OR o.camera_id = ANY(CAST(:cameras AS uuid[]))
@@ -945,7 +970,7 @@ class SqlAssistantTools(_Base):
         for o in observations:
             if o.camera_id and o.camera_id not in seen_cams and len(seen_cams) < 5:
                 seen_cams.add(o.camera_id)
-                citations.append(Citation.of("CAMERA", o.camera_id, o.camera_name))
+                citations.append(Citation.of("CAMERA", o.camera_id, o.camera_name, o.camera_code))
         data = {
             "case": self._case_dict(case),
             "window_minutes": int(window.total_seconds() // 60),

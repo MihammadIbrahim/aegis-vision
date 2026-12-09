@@ -16,6 +16,13 @@ Workflow (all or nothing):
 5. **Roll back** (``RollBackPersonnelImport``): an IMPORTED batch's records are deactivated (never
    deleted) and their restricted-area access revoked; history and audit stay.
 
+Member IDs and pictures (decision D-030): every imported row gets the campus's next Member ID in row order (the
+sheet's ``id`` column, when mapped, must say exactly that). A 2-file import also uploads the members' pictures (a
+``.zip`` or the image files), named after the Member ID (``12.jpg``); every row needs exactly one picture and every
+picture a row. On confirmation the rows and their pictures are written together, in the same transaction (a
+picture copied before a failure is deleted again). Rolling back releases the imported Member IDs and renumbers
+the remaining members.
+
 There is no row limit. Operational limits (upload size, unpacked size, file retention) are
 settings; an upload over a limit is refused as a whole with a clear error.
 """
@@ -23,7 +30,7 @@ settings; an upload over a limit is refused as a whole with a clear error.
 import asyncio
 import hashlib
 import shutil
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,12 +40,19 @@ from uuid import UUID, uuid4
 from src.application.interfaces.i_campus_media_storage import ICampusMediaStorage
 from src.application.services.personnel_import.annotator import write_annotated_workbook
 from src.application.services.personnel_import.mapping import (
+    MEMBER_TARGET,
     ColumnMapping,
     Confidence,
     Suggestion,
     available_targets,
     confirm_mapping,
     suggest,
+)
+from src.application.services.personnel_import.pictures import (
+    PictureBundle,
+    PictureIntake,
+    load_bundle,
+    parse_member_number,
 )
 from src.application.services.personnel_import.reader import (
     SheetReader,
@@ -94,6 +108,8 @@ class ImportLimits:
     max_uncompressed_bytes: int
     file_retention_hours: int
     chunk_rows: int
+    max_picture_bytes: int = 5_000_000
+    max_pictures: int = 20_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +126,7 @@ class PreviewRow:
     values: PersonnelValues
     category_label: str
     location: dict[str, str | None]
+    member_number: int | None = None
 
 
 def _missing() -> NotFound:
@@ -126,6 +143,10 @@ def original_path(batch: ImportBatch) -> str:
 
 def annotated_path(batch_id: UUID) -> str:
     return f"{_folder(batch_id)}/annotated.xlsx"
+
+
+def pictures_folder(batch_id: UUID) -> str:
+    return f"{_folder(batch_id)}/pictures"
 
 
 def _clean_filename(name: str | None) -> str:
@@ -191,6 +212,19 @@ class _ImportBase:
         except SpreadsheetError as error:
             raise ValidationFailed(str(error), code=error.code) from error
 
+    def _bundle(self, actor: User, batch: ImportBatch) -> PictureBundle | None:
+        """The pictures of a 2-file import (None for a sheet alone)."""
+        if batch.picture_count is None:
+            return None
+        bundle = load_bundle(self._path(actor, pictures_folder(batch.id)))
+        if bundle is None:
+            raise Gone("The uploaded pictures are no longer available. Upload them again.", code="IMPORT_FILE_EXPIRED")
+        return bundle
+
+    async def _member_start(self) -> int:
+        _, last = await self._personnel.member_counts()
+        return (last or 0) + 1
+
     async def _view(self, batch: ImportBatch) -> ImportView:
         custom = await self._personnel.custom_fields()
         targets = available_targets(custom)
@@ -232,7 +266,15 @@ class _ImportBase:
             await self._locations.buildings(), await self._locations.floors(), await self._locations.areas()
         )
         validation = ImportValidation(
-            rules, mapping, batch.headers, index, self._personnel, self._clock().date(), self._limits.chunk_rows
+            rules,
+            mapping,
+            batch.headers,
+            index,
+            self._personnel,
+            self._clock().date(),
+            self._limits.chunk_rows,
+            member_start=await self._member_start(),
+            pictures=self._bundle(actor, batch),
         )
         await validation.run(reader)
         await self._imports.replace_issues(
@@ -293,7 +335,9 @@ class UploadPersonnelImport(_ImportBase):
         *,
         sheet_name: str | None = None,
         header_row: int = 1,
+        pictures: Sequence[tuple[str | None, AsyncIterator[bytes]]] = (),
     ) -> ImportView:
+        """``pictures`` (2-file import, D-030): one ``.zip`` archive or the image files themselves."""
         ensure_personnel_manager(actor)
         await self.purge_expired(actor)
         batch_id = uuid4()
@@ -323,6 +367,7 @@ class UploadPersonnelImport(_ImportBase):
             reader = SheetReader(stored, file_format, sheet_name=sheet_name, header_row=header_row)
             headers = await asyncio.to_thread(reader.headers)
             sheets = await asyncio.to_thread(reader.sheet_names)
+            bundle = await self._receive_pictures(actor, batch_id, pictures) if pictures else None
             await self._imports.add_batch(
                 batch_id,
                 {
@@ -333,16 +378,14 @@ class UploadPersonnelImport(_ImportBase):
                     "sheet_name": reader.sheet_name,
                     "header_row": header_row,
                     "headers": headers,
+                    "picture_count": None if bundle is None else bundle.count,
                 },
                 actor.id,
             )
-            await self._audit.record(
-                actor,
-                "PERSONNEL_IMPORT_UPLOADED",
-                "PERSONNEL_IMPORT",
-                batch_id,
-                {"format": file_format, "size_bytes": size, "columns": len(headers)},
-            )
+            details: dict[str, Any] = {"format": file_format, "size_bytes": size, "columns": len(headers)}
+            if bundle is not None:
+                details["pictures"] = bundle.count
+            await self._audit.record(actor, "PERSONNEL_IMPORT_UPLOADED", "PERSONNEL_IMPORT", batch_id, details)
             batch = await self._batch(batch_id)
             view = await self._view(batch)
             await self._transaction.commit()
@@ -353,6 +396,48 @@ class UploadPersonnelImport(_ImportBase):
             shutil.rmtree(folder, ignore_errors=True)
             raise
         return ImportView(view.batch, sheets, view.suggestions, view.targets)
+
+    async def _receive_pictures(
+        self, actor: User, batch_id: UUID, pictures: Sequence[tuple[str | None, AsyncIterator[bytes]]]
+    ) -> PictureBundle:
+        folder = self._path(actor, pictures_folder(batch_id))
+        intake = PictureIntake(
+            folder,
+            max_picture_bytes=self._limits.max_picture_bytes,
+            max_pictures=self._limits.max_pictures,
+            max_total_bytes=self._limits.max_uncompressed_bytes,
+        )
+        names = [_clean_filename(n) for n, _ in pictures]
+        archives = [n for n in names if n.lower().endswith(".zip")]
+        if archives and len(pictures) > 1:
+            raise ValidationFailed(
+                "Upload the pictures either as one .zip archive or as image files, not both.",
+                code="INVALID_PICTURE_UPLOAD",
+            )
+        for name, (_, chunks) in zip(names, pictures, strict=True):
+            if archives:
+                archive = folder.parent / "pictures.zip"
+                size = 0
+                with archive.open("wb") as handle:
+                    async for chunk in chunks:
+                        size += len(chunk)
+                        if size > self._limits.max_upload_bytes:
+                            raise ValidationFailed(
+                                f"The picture archive is larger than the {self._limits.max_upload_bytes} bytes this "
+                                "server accepts (PERSONNEL_IMPORT_MAX_UPLOAD_BYTES). Nothing was imported.",
+                                code="FILE_TOO_LARGE",
+                            )
+                        handle.write(chunk)
+                await asyncio.to_thread(intake.add_archive, archive, name)
+                archive.unlink(missing_ok=True)
+            else:
+                data = b""
+                async for chunk in chunks:
+                    data += chunk
+                    if len(data) > self._limits.max_picture_bytes:
+                        break
+                intake.add(name, data)
+        return intake.save()
 
 
 class ValidatePersonnelImport(_ImportBase):
@@ -411,7 +496,12 @@ class ConfirmPersonnelImport(_ImportBase):
             )
 
         rules = await campus_rules(self._personnel)
+        await self._personnel.lock_member_numbers()
+        start = await self._member_start()
+        bundle = self._bundle(actor, batch)
         imported = 0
+        linked = 0
+        written: list[str] = []
         try:
             mapping = confirm_mapping(batch.headers, dict(enumerate(batch.mapping)), list(rules.custom_fields.values()))
             index = LocationIndex(
@@ -426,20 +516,38 @@ class ConfirmPersonnelImport(_ImportBase):
                 self._clock().date(),
                 self._limits.chunk_rows,
                 stop_at_first_error=True,
+                member_start=start,
+                pictures=bundle,
             )
             async for chunk in validation.chunks(reader):
-                people = [
-                    NewPersonnel(
-                        uuid4(), generate_personnel_code(), row.values, row.location, CreatedVia.IMPORT.value, batch.id
+                people = []
+                for row in chunk:
+                    person_id = uuid4()
+                    photo, kind = self._copy_picture(actor, batch, bundle, row.member_number, person_id, written)
+                    linked += photo is not None
+                    people.append(
+                        NewPersonnel(
+                            person_id,
+                            generate_personnel_code(),
+                            row.values,
+                            row.location,
+                            CreatedVia.IMPORT.value,
+                            batch.id,
+                            member_number=row.member_number,
+                            photo_path=photo,
+                            photo_content_type=kind,
+                        )
                     )
-                    for row in chunk
-                ]
                 await self._personnel.add_many(people, actor.id)
                 imported += len(people)
             if validation.error_count:
                 raise ImportBlocked("blocking errors")
         except (ImportBlocked, Conflict, ValidationFailed) as problem:
+            self._forget(actor, written)
             await self._recover(actor, batch_id, problem)
+        except BaseException:
+            self._forget(actor, written)
+            raise
 
         await self._imports.update_batch(
             batch_id,
@@ -452,16 +560,43 @@ class ConfirmPersonnelImport(_ImportBase):
                 "failure_reason": None,
             },
         )
-        await self._audit.record(
-            actor,
-            "PERSONNEL_IMPORT_CONFIRMED",
-            "PERSONNEL_IMPORT",
-            batch_id,
-            {"imported_count": imported, "warning_count": batch.warning_count},
-        )
+        details: dict[str, Any] = {"imported_count": imported, "warning_count": batch.warning_count}
+        if imported:
+            details.update(first_member_number=start, last_member_number=start + imported - 1)
+        if bundle is not None:
+            details["pictures_linked"] = linked
+        await self._audit.record(actor, "PERSONNEL_IMPORT_CONFIRMED", "PERSONNEL_IMPORT", batch_id, details)
         view = await self._view(await self._batch(batch_id))
-        await self._transaction.commit()
+        try:
+            await self._transaction.commit()
+        except BaseException:
+            self._forget(actor, written)
+            raise
         return view
+
+    def _copy_picture(
+        self,
+        actor: User,
+        batch: ImportBatch,
+        bundle: PictureBundle | None,
+        number: int,
+        person_id: UUID,
+        written: list[str],
+    ) -> tuple[str | None, str | None]:
+        """The row's picture becomes the member's photo (stored under the member's unchanging internal ID)."""
+        if bundle is None or number not in bundle.stored:
+            return None, None
+        stored, content_type = bundle.stored[number]
+        data = self._path(actor, f"{pictures_folder(batch.id)}/{stored}").read_bytes()
+        path = f"personnel/{person_id}/photo-{uuid4().hex}.{stored.rsplit('.', 1)[-1]}"
+        self._storage.write_file(actor.organization_id, actor.campus_id, path, data)
+        written.append(path)
+        return path, content_type
+
+    def _forget(self, actor: User, written: list[str]) -> None:
+        for path in written:
+            self._storage.remove_file(actor.organization_id, actor.campus_id, path)
+        written.clear()
 
     async def _recover(self, actor: User, batch_id: UUID, problem: Exception) -> NoReturn:
         """Nothing was imported (rolled back). Validate again so the batch shows what changed."""
@@ -518,8 +653,10 @@ class RollBackPersonnelImport(_ImportBase):
         if len(note) > 400:
             raise ValidationFailed("The reason must be at most 400 characters.", code="INVALID_REASON")
         text = "Import rolled back" + (f": {note}" if note else ".")
+        await self._personnel.lock_member_numbers()
         people = await self._personnel.deactivate_import(batch_id, actor.id, text)
         revoked = await self._access.revoke_all_for(people, DEACTIVATED_GRANT_REASON, actor.id)
+        shifted = await self._personnel.renumber_members()
         await self._imports.update_batch(
             batch_id,
             {
@@ -534,7 +671,12 @@ class RollBackPersonnelImport(_ImportBase):
             "PERSONNEL_IMPORT_ROLLED_BACK",
             "PERSONNEL_IMPORT",
             batch_id,
-            {"deactivated": len(people), "access_revoked": revoked, "reason_given": bool(note)},
+            {
+                "deactivated": len(people),
+                "access_revoked": revoked,
+                "reason_given": bool(note),
+                "members_shifted": shifted,
+            },
         )
         view = await self._view(await self._batch(batch_id))
         await self._transaction.commit()
@@ -597,6 +739,7 @@ class ViewPersonnelImports(_ImportBase):
         targets = list(batch.mapping)
         today = self._clock().date()
         labels = {c.id: c.label for c in rules.categories}
+        start = await self._member_start() if batch.status == VALIDATED else None
 
         def window() -> list[PreviewRow]:
             rows: list[PreviewRow] = []
@@ -606,6 +749,8 @@ class ViewPersonnelImports(_ImportBase):
                 if len(rows) >= limit:
                     break
                 raw = {t: row.cells[i].value for i, t in enumerate(targets) if t != "IGNORE" and i < len(row.cells)}
+                given = parse_member_number(raw.pop(MEMBER_TARGET, None))
+                member = given if given is not None else (None if start is None else start + position)
                 location = {
                     k: (None if raw.get(k) is None else str(raw.get(k)))
                     for k in ("assigned_building", "assigned_floor", "assigned_area")
@@ -616,7 +761,7 @@ class ViewPersonnelImports(_ImportBase):
                     location_given=any(location.values()),
                 )
                 if values is not None:
-                    rows.append(PreviewRow(row.number, values, labels.get(values.category_id, ""), location))
+                    rows.append(PreviewRow(row.number, values, labels.get(values.category_id, ""), location, member))
             return rows
 
         return await asyncio.to_thread(window)

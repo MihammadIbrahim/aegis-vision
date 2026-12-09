@@ -4,6 +4,8 @@ GET    /evidence                    list (?q=, ?kind=, ?camera_id=, ?alert_id=, 
                                     ?area_id=, ?incident_id=, ?since=, ?until=, ?limit=, ?offset=)
 POST   /evidence/from-alert         save a clip or snapshot of an alert
 POST   /evidence/from-playback      save a clip or snapshot from a recording segment
+GET    /evidence/staging            the "Last 24 Hours" alerts: vault state and temporary-snapshot expiry (D-032)
+POST   /evidence/promote-alert      "Save to Permanent Vault": idempotent per alert and kind, audited (D-032)
 GET    /evidence/{id}               details
 GET    /evidence/{id}/media         the file (audited as a view)
 PATCH  /evidence/{id}               title, notes, investigation reference, tags
@@ -17,16 +19,20 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import FileResponse
 
+from src.application.dtos.alert_dto import AlertResponse
 from src.application.dtos.evidence_dto import (
     EvidenceDeleteRequest,
     EvidenceResponse,
     EvidenceUpdateRequest,
+    PromoteAlertRequest,
+    PromoteAlertResponse,
     SaveFromAlertRequest,
     SaveFromPlaybackRequest,
 )
-from src.application.use_cases.evidence_use_cases import ClipWindow, EvidenceVault
+from src.application.use_cases.evidence_use_cases import ClipWindow, EvidenceStaging, EvidenceVault
 from src.domain.entities.user import User
 from src.domain.repositories.i_evidence_repo import EvidenceFilter
+from src.infrastructure.database.repositories.alert_repository import SqlAlertRepository
 from src.infrastructure.database.repositories.audit_log_repository import SqlOrganizationAuditLog
 from src.infrastructure.database.repositories.evidence_repository import SqlEvidenceRepository
 from src.infrastructure.database.repositories.recording_repository import SqlRecordingRepository
@@ -99,6 +105,25 @@ async def save_from_playback(
         actor, body.segment_id, body.kind, body.start_offset_seconds, body.end_offset_seconds, body.to_details()
     )
     return EvidenceResponse.of(item)
+
+
+@router.get("/staging", response_model=list[AlertResponse])
+async def staging_alerts(
+    request: Request, actor: StaffDep, session: SessionDep, limit: int = Query(default=200, ge=1, le=500)
+) -> list[AlertResponse]:
+    hours = request.app.state.settings.alert_snapshot_staging_hours
+    alerts = await EvidenceStaging(SqlAlertRepository(session), hours=hours).list_alerts(actor, limit)
+    return [AlertResponse.of(a) for a in alerts]
+
+
+@router.post("/promote-alert", response_model=PromoteAlertResponse, status_code=201)
+async def promote_alert(
+    body: PromoteAlertRequest, request: Request, response: Response, actor: StaffDep, session: SessionDep
+) -> PromoteAlertResponse:
+    item, created = await vault(actor, session, request).promote_alert(actor, body.alert_id, body.kind)
+    if not created:
+        response.status_code = 200
+    return PromoteAlertResponse(created=created, evidence=EvidenceResponse.of(item))
 
 
 @router.get("/{evidence_id}", response_model=EvidenceResponse)

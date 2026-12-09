@@ -6,7 +6,14 @@
  * confirmed "Acknowledge Alert" or "I'm Responding" for every such alert, when the alerts are resolved or dismissed,
  * or when the session ends. Tapping outside or the Android back button does not silence it; "View details" only
  * shrinks it to a red banner (the siren keeps ringing) so the Guard can read the alert first.
+ *
+ * In the foreground the in-app siren rings. In the background (and when the app is killed, through the data-only
+ * alarm push) the looping alarm notification rings instead, with an Acknowledge button
+ * (`notifications/alarmNotifications.ts`). Coming back to the foreground cancels those notifications, and the in-app
+ * alarm takes over, so an alert never rings twice. An acknowledgement from the notification, or an alarm push,
+ * refreshes the alert list here.
  */
+import notifee from "@notifee/react-native";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
@@ -25,10 +32,16 @@ import { ApiError, errorMessage } from "../api/client";
 import type { AlertResponse } from "../api/types";
 import { useSession } from "../auth/SessionProvider";
 import { applyConfirmedAction, useAlertsQuery } from "../features/alerts/queries";
-import { ALERT_TYPE_LABEL, byUrgency, isEscalatedToMe, needsAcknowledgement } from "../lib/format";
+import { byUrgency, isEscalatedToMe, needsAcknowledgement } from "../lib/format";
 import { newId } from "../lib/ids";
 import { qk } from "../lib/queryKeys";
-import { notifyAlarmInBackground } from "../notifications/notifications";
+import {
+  cancelAlarmNotification,
+  cancelAllAlarmNotifications,
+  handleAlarmEvent,
+  showAlarmNotification,
+  subscribeAlarmSignals,
+} from "../notifications/alarmNotifications";
 import { type AlarmEngine, ExpoAlarmEngine } from "./engine";
 
 export interface AlarmValue {
@@ -59,6 +72,7 @@ export function AlarmProvider({ children, engine: injected }: { children: ReactN
   const [error, setError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const notified = useRef(new Set<string>());
+  const [foreground, setForeground] = useState(isForeground(AppState.currentState));
 
   const pending = useMemo(
     () => (alerts.data ?? []).filter((a) => needsAcknowledgement(a) && !confirmed.has(a.id)).sort(byUrgency),
@@ -70,33 +84,70 @@ export function AlarmProvider({ children, engine: injected }: { children: ReactN
   const minimized = ringing && minimizedFor === signature;
 
   useEffect(() => {
-    if (ringing) void engine.start();
+    const subscription = AppState.addEventListener("change", (state) => setForeground(isForeground(state)));
+    return () => subscription.remove();
+  }, []);
+
+  // The in-app siren rings only in the foreground; in the background the looping notification rings instead.
+  useEffect(() => {
+    if (ringing && foreground) void engine.start();
     else if (!testing) void engine.stop();
-  }, [ringing, testing, engine]);
+  }, [ringing, foreground, testing, engine]);
 
   // A confirmation is final on the server (a recipient never goes back to NOTIFIED, decision D-013), so the
   // confirmed IDs only bridge the moment until the refreshed alert list says the same.
 
-  // In the background, also post a loud local notification on the alarm channel (once per alert).
+  // Background: one looping alarm notification per unacknowledged alert (with Acknowledge); removed when the alert
+  // no longer needs acknowledging. Foreground: all of them are cancelled, as the in-app alarm rings.
   useEffect(() => {
-    if (AppState.currentState === "active") return;
+    if (foreground) {
+      notified.current.clear();
+      void cancelAllAlarmNotifications();
+      return;
+    }
+    const open = new Set(pending.map((a) => a.id));
+    for (const alertId of notified.current) {
+      if (open.has(alertId)) continue;
+      notified.current.delete(alertId);
+      void cancelAlarmNotification(alertId);
+    }
     for (const alert of pending) {
       if (notified.current.has(alert.id)) continue;
       notified.current.add(alert.id);
-      void notifyAlarmInBackground(
-        alert.id,
-        `${alert.priority === "HIGH" ? "HIGH PRIORITY: " : ""}${ALERT_TYPE_LABEL[alert.alert_type]}`,
-        "Open the Guard app to acknowledge this alert.",
-      ).catch(() => undefined);
+      void showAlarmNotification({
+        kind: isEscalatedToMe(alert) ? "ALERT_ESCALATED" : "ALERT_NEW",
+        alertId: alert.id,
+        alertType: alert.alert_type,
+        priority: alert.priority,
+      });
     }
-  }, [pending]);
+  }, [pending, foreground]);
+
+  // An alarm push refreshes the list; an acknowledgement from the notification stops the in-app alarm for it.
+  useEffect(
+    () =>
+      subscribeAlarmSignals((signal) => {
+        if (signal.type === "acknowledged") setConfirmed((set) => new Set(set).add(signal.alertId));
+        void queryClient.invalidateQueries({ queryKey: qk.alerts });
+      }),
+    [queryClient],
+  );
+  useEffect(() => {
+    try {
+      return notifee.onForegroundEvent((event) => void handleAlarmEvent(event));
+    } catch {
+      return undefined; // Notifee unavailable (Expo Go)
+    }
+  }, []);
 
   // Session ended (sign-out, ASSIGNMENT_CHANGED, ORGANIZATION_INACTIVE): silence everything.
   useEffect(
     () =>
       onSignOut(async () => {
         setConfirmed(new Set());
+        notified.current.clear();
         await engine.stop();
+        await cancelAllAlarmNotifications();
       }),
     [onSignOut, engine],
   );
@@ -114,6 +165,7 @@ export function AlarmProvider({ children, engine: injected }: { children: ReactN
             : await alertsApi.responding(alert.id, clientActionId);
         // Confirmed by the server (DONE, UNCHANGED or REPLAYED): only now may this alert stop ringing.
         setConfirmed((set) => new Set(set).add(alert.id));
+        void cancelAlarmNotification(alert.id);
         queryClient.setQueryData<AlertResponse[]>(qk.alerts, (list) =>
           list?.map((a) => (a.id === alert.id ? applyConfirmedAction(a, action, result) : a)),
         );
@@ -173,6 +225,11 @@ export function useAlarm(): AlarmValue {
   const value = useContext(AlarmContext);
   if (!value) throw new Error("useAlarm must be used inside AlarmProvider");
   return value;
+}
+
+/** Anything but "background" counts as the foreground ("inactive" is a brief overlay; tests report "active"). */
+function isForeground(state: string | null | undefined): boolean {
+  return state !== "background";
 }
 
 /** "I'm Responding" is the main action for alerts that reached this Guard through an escalation. */

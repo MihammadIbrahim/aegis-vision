@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from src.domain.entities.evidence import EvidenceItem
+from src.domain.entities.evidence import EvidenceItem, EvidenceKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,3 +62,9 @@ class IEvidenceRepository(Protocol):
     async def delete(self, evidence_id: UUID, organization_id: UUID, campus_id: UUID) -> bool: ...
 
     async def alert_source(self, alert_id: UUID, organization_id: UUID, campus_id: UUID) -> AlertSource | None: ...
+
+    async def lock_alert_promotion(self, alert_id: UUID, kind: EvidenceKind) -> None: ...
+
+    async def alert_item(
+        self, alert_id: UUID, kind: EvidenceKind, organization_id: UUID, campus_id: UUID
+    ) -> EvidenceItem | None: ...

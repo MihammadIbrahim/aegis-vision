@@ -39,13 +39,17 @@ class Citation:
     id: str
     label: str
     route: str
+    camera_code: str | None = None  # CAMERA citations: the location-based Camera ID (decision D-029)
 
     @classmethod
-    def of(cls, entity_type: EntityType, entity_id: object, label: str) -> Citation:
-        return cls(entity_type, str(entity_id), label[:160], route_for(entity_type, str(entity_id)))
+    def of(cls, entity_type: EntityType, entity_id: object, label: str, camera_code: str | None = None) -> Citation:
+        return cls(entity_type, str(entity_id), label[:160], route_for(entity_type, str(entity_id)), camera_code)
 
     def to_dict(self) -> dict[str, str]:
-        return {"entity_type": self.entity_type, "id": self.id, "label": self.label, "route": self.route}
+        out = {"entity_type": self.entity_type, "id": self.id, "label": self.label, "route": self.route}
+        if self.camera_code:
+            out["camera_code"] = self.camera_code
+        return out
 
 
 @dataclass(frozen=True, slots=True)

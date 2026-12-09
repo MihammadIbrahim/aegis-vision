@@ -1,6 +1,7 @@
-"""Camera Management (migration 0014, decision D-012): full camera management for Admins and
-Supervisors in their own campus, no camera changes for Guards, indoor and outdoor locations,
-validation, duplicates, campus isolation (API and database), and the export."""
+"""Camera Management (migrations 0014 and 0034, decisions D-012 and D-029): full camera management for Admins and
+Supervisors in their own campus, no camera changes for Guards, indoor and outdoor locations (set with Generate ID →
+Assign since D-029), validation, duplicates, campus isolation (API and database), and the export. The D-029
+inventory, Camera ID and history rules themselves are in ``test_camera_inventory.py``."""
 
 # ruff: noqa: F811  (the imported ``ucp`` fixture is used as a test parameter)
 
@@ -35,10 +36,54 @@ async def ok(client: AsyncClient, user: dict[str, Any], method: str, path: str =
     return response.json() if response.content else None
 
 
-def body(
-    name: str, url: str | None = None, kind: str = "RTSP", location: dict[str, str] | None = None
-) -> dict[str, Any]:
-    return {"display_name": name, "connection_type": kind, "stream_url": url, "location": location}
+_SERIAL = iter(range(1, 1_000_000))
+
+
+def unique_mac() -> str:
+    n = next(_SERIAL)
+    return f"02:00:00:{n >> 16 & 255:02X}:{n >> 8 & 255:02X}:{n & 255:02X}"
+
+
+def body(name: str | None, url: str | None = None, kind: str = "RTSP", mac: str | None = None) -> dict[str, Any]:
+    """POST /cameras (D-029 inventory registration). A unique MAC address and stream URL unless given."""
+    if url is None:
+        n = next(_SERIAL)
+        url = (
+            f"rtsp://10.{n >> 16 & 255}.{n >> 8 & 255}.{n & 255}/live"
+            if kind == "RTSP"
+            else f"http://10.0.0.{n % 250 + 1}/onvif"
+        )
+    payload: dict[str, Any] = {"mac_address": mac or unique_mac(), "connection_type": kind, "stream_url": url}
+    if name is not None:
+        payload["display_name"] = name
+    return payload
+
+
+def details(name: str, url: str | None = None, kind: str = "RTSP", **extra: Any) -> dict[str, Any]:
+    """PUT /cameras/{id}: the details only (the location changes with Assign / Reassign / Unassign)."""
+    return {"display_name": name, "connection_type": kind, "stream_url": url, **extra}
+
+
+async def generate(client: AsyncClient, user: dict[str, Any], location: dict[str, str]) -> str:
+    response = await call(client, user, "POST", "/generate-id", location)
+    assert response.status_code == 200, response.text
+    return str(response.json()["camera_code"])
+
+
+async def assign(
+    client: AsyncClient, user: dict[str, Any], camera_id: str, location: dict[str, str], action: str = "assign"
+) -> Any:
+    """Generate ID for the place, then Assign (or Reassign) with it, as the Cameras page does."""
+    code = await generate(client, user, location)
+    return await ok(client, user, "POST", f"/{camera_id}/{action}", {"location": location, "camera_code": code})
+
+
+async def placed(
+    client: AsyncClient, user: dict[str, Any], name: str, location: dict[str, str], url: str | None = None
+) -> Any:
+    """Registers a camera and assigns it to the location."""
+    camera = await ok(client, user, "POST", body=body(name, url))
+    return await assign(client, user, camera["id"], location)
 
 
 @pytest.fixture
@@ -78,23 +123,20 @@ async def test_admins_and_supervisors_fully_manage_cameras(
     owner_query,
 ) -> None:
     user = ucp[who]
-    created = await ok(
-        registration_client,
-        user,
-        "POST",
-        body=body(
-            "Roof Cam",
-            "rtsp://10.0.0.21:554/stream1",
-            location={"building_id": sites["block"], "area_id": sites["roof"]},
-        ),
-    )
+    created = await ok(registration_client, user, "POST", body=body("Roof Cam", "rtsp://10.0.0.21:554/stream1"))
     camera_id = created["id"]
     assert created["display_name"] == "Roof Cam" and created["connection_type"] == "RTSP"
-    assert created["stream_url"] == "rtsp://10.0.0.21:554/stream1" and created["environment"] == "INDOOR"
-    assert created["location"]["level"] == "AREA" and created["location"]["area_name"] == "Roof"
-    assert created["location"]["floor_id"] is None  # an indoor area with no floor
+    assert created["stream_url"] == "rtsp://10.0.0.21:554/stream1" and created["environment"] is None
+    assert (created["assignment_status"], created["camera_code"], created["location"]) == ("UNASSIGNED", None, None)
 
-    assert await ok(registration_client, user, "GET", f"/{camera_id}") == created
+    assigned = await assign(
+        registration_client, user, camera_id, {"building_id": sites["block"], "area_id": sites["roof"]}
+    )
+    assert assigned["environment"] == "INDOOR" and assigned["assignment_status"] == "ASSIGNED"
+    assert assigned["location"]["level"] == "AREA" and assigned["location"]["area_name"] == "Roof"
+    assert assigned["location"]["floor_id"] is None  # an indoor area with no floor
+
+    assert await ok(registration_client, user, "GET", f"/{camera_id}") == assigned
     assert camera_id in [c["id"] for c in await ok(registration_client, user, "GET")]
 
     updated = await ok(
@@ -102,19 +144,23 @@ async def test_admins_and_supervisors_fully_manage_cameras(
         user,
         "PUT",
         f"/{camera_id}",
-        body(
-            "Lobby Cam",
-            "https://cam-lobby.local/onvif/device_service",
-            "ONVIF",
-            {"building_id": sites["block"], "floor_id": sites["ground"], "area_id": sites["lobby"]},
-        ),
+        details("Lobby Cam", "https://cam-lobby.local/onvif/device_service", "ONVIF"),
     )
     assert (updated["display_name"], updated["connection_type"]) == ("Lobby Cam", "ONVIF")
-    assert (updated["location"]["floor_name"], updated["location"]["area_name"]) == ("Ground", "Lobby")
+    # Editing the details never moves the camera or changes its Camera ID.
+    assert (updated["location"], updated["camera_code"]) == (assigned["location"], assigned["camera_code"])
     assert updated["updated_at"] >= created["updated_at"]
 
-    cleared = await ok(registration_client, user, "PUT", f"/{camera_id}", body("Lobby Cam", kind="ONVIF"))
-    assert cleared["location"] is None and cleared["environment"] is None and cleared["stream_url"] is None
+    cleared = await ok(registration_client, user, "PUT", f"/{camera_id}", details("Lobby Cam", kind="ONVIF"))
+    assert cleared["stream_url"] is None and cleared["location"] == assigned["location"]
+    # The location is not part of the details any more (D-029: Assign / Reassign / Unassign).
+    refused = await call(
+        registration_client, user, "PUT", f"/{camera_id}", details("Lobby Cam", kind="ONVIF", location=None)
+    )
+    assert refused.status_code == 422
+
+    unassigned = await ok(registration_client, user, "POST", f"/{camera_id}/unassign")
+    assert unassigned["location"] is None and unassigned["environment"] is None
 
     await ok(registration_client, user, "DELETE", f"/{camera_id}")
     assert (await call(registration_client, user, "GET", f"/{camera_id}")).status_code == 404
@@ -122,12 +168,18 @@ async def test_admins_and_supervisors_fully_manage_cameras(
     assert count(owner_query, "SELECT 1 FROM cameras WHERE id = %(c)s", c=camera_id) == 0
 
 
-async def test_a_camera_can_be_registered_before_it_is_connected(
+async def test_a_new_camera_needs_its_stream_url_but_an_existing_one_may_drop_it(
     registration_client: AsyncClient,
     ucp: dict[str, Any],
 ) -> None:
+    # D-029: registration takes MAC address, connection type and stream URL (display name optional).
+    missing = await call(registration_client, ucp["sa"], "POST", body={**body("Spare Camera"), "stream_url": " "})
+    assert missing.status_code == 422 and missing.json()["code"] == "STREAM_URL_REQUIRED"
+    absent = {k: v for k, v in body("Spare Camera").items() if k != "stream_url"}
+    assert (await call(registration_client, ucp["sa"], "POST", body=absent)).status_code == 422
     created = await ok(registration_client, ucp["sa"], "POST", body=body("Spare Camera"))
-    assert (created["stream_url"], created["location"], created["environment"]) == (None, None, None)
+    edited = await ok(registration_client, ucp["sa"], "PUT", f"/{created['id']}", details("Spare Camera"))
+    assert (edited["stream_url"], edited["location"], edited["environment"]) == (None, None, None)
 
 
 async def test_supervisors_still_cannot_manage_buildings(
@@ -161,8 +213,13 @@ async def test_guards_cannot_manage_cameras(
         ("GET", "", None),
         ("GET", f"/{camera}", None),
         ("POST", "", body("Guard Cam")),
-        ("PUT", f"/{camera}", body("Hacked")),
+        ("PUT", f"/{camera}", details("Hacked")),
         ("DELETE", f"/{camera}", None),
+        ("POST", "/generate-id", {"building_id": str(uuid4())}),
+        ("POST", f"/{camera}/assign", {"location": {"building_id": str(uuid4())}, "camera_code": "ABC-F01-GEN-001"}),
+        ("POST", f"/{camera}/unassign", None),
+        ("POST", f"/{camera}/reassign", {"location": {"building_id": str(uuid4())}, "camera_code": "ABC-F01-GEN-001"}),
+        ("GET", f"/{camera}/history", None),
     ]:
         assert (await call(registration_client, ga, method, path, payload)).status_code == 403, (method, path)
     # The database refuses Guards' camera writes too (they still read their campus, as before).
@@ -186,7 +243,7 @@ async def test_guards_cannot_manage_cameras(
 @pytest.mark.parametrize(
     ("payload", "status", "code"),
     [
-        (body("  "), 422, "INVALID_NAME"),
+        ({**body(None), "display_name": "  x\x01"}, 422, "INVALID_NAME"),
         (body("x" * 121), 422, "INVALID_NAME"),
         (body("Cam", "http://10.0.0.5/stream"), 422, "INVALID_STREAM_URL"),  # RTSP needs rtsp://
         (body("Cam", "rtsp://10.0.0.5/stream", "ONVIF"), 422, "INVALID_STREAM_URL"),  # ONVIF needs http(s)://
@@ -196,7 +253,9 @@ async def test_guards_cannot_manage_cameras(
         (body("Cam", "rtsp://bad_host!/stream"), 422, "INVALID_STREAM_URL"),
         (body("Cam", "rtsp://10.0.0.5/my stream"), 422, "INVALID_STREAM_URL"),
         (body("Cam", "rtsp://"), 422, "INVALID_STREAM_URL"),
-        (body("Cam", kind="HTTP"), 422, None),
+        ({**body("Cam"), "location": None}, 422, None),  # D-029: registered UNASSIGNED; Assign sets the location
+        ({**body("Cam"), "ai_modules": {"weapon_detection": True}}, 422, None),  # no AI module before Assign
+        ({**body("Cam"), "connection_type": "HTTP"}, 422, None),
         ({**body("Cam"), "password": "secret"}, 422, None),
     ],
 )
@@ -240,10 +299,10 @@ async def test_names_and_stream_urls_are_unique_per_campus(
     # Another campus may use the same name and address (a different site and network).
     await ok(registration_client, b, "POST", body=body("Entrance", "rtsp://10.1.1.1/live"))
     second = await ok(registration_client, a, "POST", body=body("Exit"))
-    rename = await call(registration_client, a, "PUT", f"/{second['id']}", body("entrance"))
+    rename = await call(registration_client, a, "PUT", f"/{second['id']}", details("entrance"))
     assert rename.status_code == 409 and rename.json()["code"] == "CAMERA_NAME_TAKEN"
     # Keeping its own name is fine.
-    assert (await ok(registration_client, a, "PUT", f"/{first['id']}", body("Entrance", "rtsp://10.1.1.1/live")))[
+    assert (await ok(registration_client, a, "PUT", f"/{first['id']}", details("Entrance", "rtsp://10.1.1.1/live")))[
         "id"
     ] == first["id"]
 
@@ -257,11 +316,8 @@ async def test_indoor_and_outdoor_locations(
     sites: dict[str, str],
 ) -> None:
     sa = ucp["sa"]
-    outdoor = await ok(
-        registration_client,
-        sa,
-        "POST",
-        body=body("Gate Cam", location={"building_id": sites["fence"], "area_id": sites["gate"]}),
+    outdoor = await placed(
+        registration_client, sa, "Gate Cam", {"building_id": sites["fence"], "area_id": sites["gate"]}
     )
     assert outdoor["environment"] == "OUTDOOR"
     assert (
@@ -273,21 +329,15 @@ async def test_indoor_and_outdoor_locations(
         None,
         "North Gate",
     )
-    under_floor = await ok(
+    under_floor = await placed(
         registration_client,
         sa,
-        "POST",
-        body=body(
-            "Lobby Cam",
-            location={"building_id": sites["block"], "floor_id": sites["ground"], "area_id": sites["lobby"]},
-        ),
+        "Lobby Cam",
+        {"building_id": sites["block"], "floor_id": sites["ground"], "area_id": sites["lobby"]},
     )
     assert under_floor["environment"] == "INDOOR" and under_floor["location"]["floor_name"] == "Ground"
-    no_floor = await ok(
-        registration_client,
-        sa,
-        "POST",
-        body=body("Roof Cam", location={"building_id": sites["block"], "area_id": sites["roof"]}),
+    no_floor = await placed(
+        registration_client, sa, "Roof Cam", {"building_id": sites["block"], "area_id": sites["roof"]}
     )
     assert no_floor["location"]["floor_id"] is None and no_floor["location"]["area_name"] == "Roof"
 
@@ -328,10 +378,19 @@ async def test_invalid_locations_are_refused(
 ) -> None:
     ids = {**sites, "unknown": str(uuid4())}
     location = {f"{level}_id": ids[name] for level, name in selection.items()}
-    before = count(owner_query, "SELECT 1 FROM cameras")
-    response = await call(registration_client, ucp["a"], "POST", body=body("Odd Cam", location=location))
+    camera = await ok(registration_client, ucp["a"], "POST", body=body("Odd Cam"))
+    response = await call(registration_client, ucp["a"], "POST", "/generate-id", location)
     assert response.status_code == status and response.json()["code"] == code, response.text
-    assert count(owner_query, "SELECT 1 FROM cameras") == before
+    response = await call(
+        registration_client,
+        ucp["a"],
+        "POST",
+        f"/{camera['id']}/assign",
+        {"location": location, "camera_code": "ADM-F00-LOB-001"},
+    )
+    assert response.status_code == status and response.json()["code"] == code, response.text
+    assert count(owner_query, "SELECT 1 FROM camera_code_sequences") == 0
+    assert one(owner_query, "SELECT assignment_status FROM cameras WHERE id = %(c)s", c=camera["id"]) == "UNASSIGNED"
 
 
 # --- Campus isolation ----------------------------------------------------------------------------------------
@@ -350,8 +409,10 @@ async def test_another_campus_cannot_reach_these_cameras(
         assert camera["id"] not in str(listed) and "Private Cam" not in str(listed)
         for method, path, payload in [
             ("GET", f"/{camera['id']}", None),
-            ("PUT", f"/{camera['id']}", body("Hijacked")),
+            ("PUT", f"/{camera['id']}", details("Hijacked")),
             ("DELETE", f"/{camera['id']}", None),
+            ("POST", f"/{camera['id']}/unassign", None),
+            ("GET", f"/{camera['id']}/history", None),
         ]:
             assert (await call(registration_client, intruder, method, path, payload)).status_code == 404, (method, path)
         assert (await ok(registration_client, intruder, "GET", "?q=10.9.9.9")) == []
@@ -365,9 +426,9 @@ async def test_another_campus_cannot_reach_these_cameras(
     moved = await call(
         registration_client,
         a,
-        "PUT",
-        f"/{camera['id']}",
-        body("Private Cam", location={"building_id": sites["b_block"]}),
+        "POST",
+        f"/{camera['id']}/assign",
+        {"location": {"building_id": sites["b_block"]}, "camera_code": "BB-ALL-GEN-001"},
     )
     assert moved.status_code == 404
     assert one(owner_query, "SELECT building_id FROM cameras WHERE id = %(c)s", c=camera["id"]) is None
@@ -387,7 +448,12 @@ async def test_the_database_keeps_cameras_inside_one_campus(
     assert changed == 0
     # A camera cannot point at another campus's location, even directly.
     with pytest.raises(DBAPIError, match="fk_cameras_building"):
-        await run_as(app_role_engine, ucp["a"]["id"], f"UPDATE cameras SET building_id = '{sites['b_block']}'")
+        await run_as(
+            app_role_engine,
+            ucp["a"]["id"],
+            f"UPDATE cameras SET building_id = '{sites['b_block']}', assignment_status = 'ASSIGNED', "
+            "camera_code = 'BB-ALL-GEN-001'",
+        )
 
 
 # --- Locations, deletion and export --------------------------------------------------------------------------
@@ -399,15 +465,12 @@ async def test_a_location_with_cameras_is_kept_until_they_move(
     sites: dict[str, str],
 ) -> None:
     a, sa = ucp["a"], ucp["sa"]
-    camera = await ok(
-        registration_client,
-        sa,
-        "POST",
-        body=body("Gate Cam", location={"building_id": sites["fence"], "area_id": sites["gate"]}),
+    camera = await placed(
+        registration_client, sa, "Gate Cam", {"building_id": sites["fence"], "area_id": sites["gate"]}
     )
     blocked = await registration_client.delete(f"/api/v1/locations/areas/{sites['gate']}", headers=headers(sa))
     assert blocked.status_code == 409 and blocked.json()["code"] == "LOCATION_NOT_EMPTY"
-    await ok(registration_client, sa, "DELETE", f"/{camera['id']}")  # removing the camera frees the area
+    await ok(registration_client, sa, "POST", f"/{camera['id']}/unassign")  # unassigning the camera frees the area
     assert (
         await registration_client.delete(f"/api/v1/locations/areas/{sites['gate']}", headers=headers(sa))
     ).status_code == 204
@@ -423,15 +486,12 @@ async def test_export_lists_camera_details(
     sites: dict[str, str],
 ) -> None:
     b = ucp["b"]
-    await ok(
+    await placed(
         registration_client,
         b,
-        "POST",
-        body=body(
-            "B Hall Cam",
-            "rtsp://192.168.5.10/live",
-            location={"building_id": sites["b_block"], "area_id": sites["b_area"]},
-        ),
+        "B Hall Cam",
+        {"building_id": sites["b_block"], "area_id": sites["b_area"]},
+        "rtsp://192.168.5.10/live",
     )
     started = (await start_deletion(registration_client, b)).json()
     export = (await registration_client.get(started["export"]["download_url"], headers=headers(b))).json()

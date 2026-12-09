@@ -51,6 +51,7 @@ class Observation:
     quality: float | None
     has_crop: bool
     model_version: str
+    camera_code: str | None = None  # the location-based Camera ID at that time (D-029); None while unassigned
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +60,7 @@ class Limitation:
     camera_name: str
     issue: str  # CAMERA_OFFLINE | REID_OFF | NO_OBSERVATIONS
     detail: str | None = None
+    camera_code: str | None = None  # the location-based Camera ID at that time (D-029); None while unassigned
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +85,7 @@ class Candidate:
     incident_number: int | None
     evidence_id: UUID | None
     crop_path: str | None = None
+    camera_code: str | None = None  # the location-based Camera ID at that time (D-029); None while unassigned
 
 
 @dataclass(frozen=True, slots=True)

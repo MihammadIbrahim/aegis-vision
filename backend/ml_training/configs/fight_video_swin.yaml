@@ -12,9 +12,11 @@ model:
 
 clip:
   clip_len: 16
-  target_fps: 8           # 16 frames = 2 s of video; keep CV_SAMPLE_FPS near this value at runtime
-  size: 160               # 160² crops: swin3d_t fits batch 16 in 16 GB with bf16; use 224 on a 4090 (batch 8)
-  resize_short: 182
+  target_fps: 5           # 16 frames = 3.2 s. Equals cv_inference's default CV_SAMPLE_FPS; the worker also resamples
+                          # its live clips to the manifest's target_fps by frame timestamp, so the span always matches.
+  size: 224               # model input 224×224 (the Kinetics-400 pre-training size)
+  resize_mode: letterbox  # the WHOLE frame fitted in, padded with the mean colour: fights at the frame edges stay visible
+  train_min_area: 0.8     # training jitter: random crop keeping ≥ 80 % of the frame before the letterbox
   windows_per_video_eval: 5
   clip_stride_seconds: 1.0
 
@@ -26,6 +28,9 @@ data:                     # several datasets are combined; each keeps its own sp
   - root: datasets/raw/UCF-Crime
     layout: ucfcrime
     ucf_extended: false   # Fighting + Assault only; true also adds Abuse and Robbery
+    # Violence clips are drawn only inside these annotated segments; violence videos without an annotation are
+    # left out (UCF-Crime labels whole videos). Normal_Videos_* are kept as negatives.
+    annotations: datasets/raw/UCF-Crime/Temporal_Anomaly_Annotation_for_Testing_Videos.txt
 split_ratios: [0.7, 0.15, 0.15]   # for datasets without an official split
 
 augment:                  # CctvAugmentConfig; same parameters across every frame of a clip
@@ -40,7 +45,7 @@ augment:                  # CctvAugmentConfig; same parameters across every fram
 
 train:
   epochs: 30
-  batch_size: 16
+  batch_size: 8           # 224² swin3d_t with bf16: 8 on a 24 GB GPU, 4 on 16 GB (RTX 4080 / 5080)
   workers: 8
   device: auto            # cuda | cpu | auto
   precision: auto         # bf16 on RTX 40-series, fp16 on older GPUs, fp32 on CPU

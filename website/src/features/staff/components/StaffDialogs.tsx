@@ -32,7 +32,7 @@ export function EditGuardDialog({ guard, onClose, onSaved }: { guard: StaffMembe
       disabled={invalid}
       onSubmit={async () =>
         onSaved(
-          await staff.updateGuard(guard.id, {
+          await (guard.role === "SUPERVISOR" ? staff.updateSupervisor : staff.updateGuard)(guard.id, {
             full_name: fullName.trim(),
             username: username.trim(),
             phone_number: phone.trim(),
@@ -50,7 +50,7 @@ export function EditGuardDialog({ guard, onClose, onSaved }: { guard: StaffMembe
       <Field label="Phone number" required error={problems.phone}>
         <input type="tel" maxLength={40} value={phone} onChange={(e) => setPhone(e.target.value)} />
       </Field>
-      <p className="hint">The email address is changed by the Guard, with a code sent to it.</p>
+      <p className="hint">The email address is changed by the {ROLE_LABEL[guard.role]}, with a code sent to it.</p>
       <OwnPassword value={password} onChange={setPassword} />
     </FormDialog>
   );
@@ -70,11 +70,14 @@ export function SetPasswordDialog({ guard, onClose, onSaved }: { guard: StaffMem
       onClose={onClose}
       disabled={!next || Boolean(problem) || again !== next || !password}
       onSubmit={async () => {
-        await staff.setGuardPassword(guard.id, { new_password: next, current_password: password });
+        const body = { new_password: next, current_password: password };
+        await (guard.role === "SUPERVISOR" ? staff.setSupervisorPassword(guard.id, body) : staff.setGuardPassword(guard.id, body));
         onSaved();
       }}
     >
-      <p className="dialog-message">The Guard is signed out everywhere and must use the new password. Tell it to them in person.</p>
+      <p className="dialog-message">
+        The {ROLE_LABEL[guard.role]} is signed out everywhere and must use the new password. Tell it to them in person.
+      </p>
       <Field label="New password" required hint={PASSWORD_HINT} error={problem}>
         <input type="password" autoComplete="new-password" maxLength={128} value={next} onChange={(e) => setNext(e.target.value)} />
       </Field>

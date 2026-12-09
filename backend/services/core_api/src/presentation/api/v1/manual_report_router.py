@@ -5,12 +5,15 @@ POST   /guard/manual-reports          submit (idempotent by client_report_id; op
 GET    /guard/manual-reports          their own reports
 GET    /guard/locations               building → floor → area options for the report form
 Admins and Supervisors (own campus):
-GET    /manual-reports                list
+GET    /manual-reports                list; optional ?q= (Guard name or ID, description), ?guard_id=, ?report_type=,
+                                      ?building_id= / ?floor_id= / ?area_id=, ?date_from= / ?date_to= (whole days in
+                                      the organization's time zone, date_to included)
 GET    /manual-reports/{id}           details
 GET    /manual-reports/{id}/photo     the photo (no caching)
 POST   /manual-reports/{id}/review    mark as reviewed (optional note)
 """
 
+from datetime import date
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
@@ -23,16 +26,21 @@ from src.application.dtos.manual_report_dto import (
     ReviewRequest,
     SubmittedReportResponse,
 )
+from src.application.use_cases.date_range import local_day_range
 from src.application.use_cases.manual_report_use_cases import (
     ReviewManualReport,
     SubmitManualReport,
     ViewManualReports,
 )
+from src.domain.repositories.i_manual_report_repo import ReportFilter
 from src.infrastructure.database.repositories.audit_log_repository import (
     SqlOrganizationAuditLog,
 )
 from src.infrastructure.database.repositories.manual_report_repository import (
     SqlManualReportRepository,
+)
+from src.infrastructure.database.repositories.organization_settings_repository import (
+    SqlOrganizationSettingsRepository,
 )
 from src.infrastructure.database.unit_of_work import SqlTransaction
 from src.presentation.dependencies import GuardDep, SessionDep, StaffDep
@@ -80,9 +88,32 @@ async def list_reports(
     session: SessionDep,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    q: str | None = Query(default=None, max_length=200, description="Guard name or Guard ID, or description text"),
+    guard_id: str | None = Query(default=None, max_length=64, description="Exact Guard ID"),
+    report_type: str | None = Query(default=None, max_length=60),
+    building_id: UUID | None = None,
+    floor_id: UUID | None = None,
+    area_id: UUID | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
 ) -> list[ManualReportResponse]:
+    time_zone = None
+    if date_from is not None or date_to is not None:
+        settings = await SqlOrganizationSettingsRepository(session).load(actor.organization_id)
+        time_zone = settings.time_zone if settings else None
+    since, until = local_day_range(date_from, date_to, time_zone)
+    where = ReportFilter(
+        q=(q or "").strip() or None,
+        guard_id=(guard_id or "").strip() or None,
+        report_type=(report_type or "").strip() or None,
+        building_id=building_id,
+        floor_id=floor_id,
+        area_id=area_id,
+        since=since,
+        until=until,
+    )
     reports = await ViewManualReports(SqlManualReportRepository(session)).list_reports(
-        actor, limit=limit, offset=offset
+        actor, limit=limit, offset=offset, where=where
     )
     return [ManualReportResponse.of(r) for r in reports]
 

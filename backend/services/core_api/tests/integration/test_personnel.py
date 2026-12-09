@@ -11,7 +11,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.exc import DBAPIError
 
-from tests.conftest import platform_auth_header, run_as
+from tests.conftest import platform_auth_header, run_as, unlock_header
 from tests.fakes import FakeEmailSender
 from tests.integration.test_ownership_and_deletion import (
     ACCOUNT,
@@ -27,8 +27,13 @@ P = "/api/v1/personnel"
 JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 200
 
 
+def unlocked(user: dict[str, Any]) -> dict[str, str]:
+    """The access token and the Personnel page unlock (decision D-030)."""
+    return {**headers(user), **unlock_header(user["id"])}
+
+
 async def call(client: AsyncClient, user: dict[str, Any], method: str, path: str = "", body: Any = None, **kw: Any):  # type: ignore[no-untyped-def]
-    return await client.request(method, f"{P}{path}", json=body, headers=headers(user), **kw)
+    return await client.request(method, f"{P}{path}", json=body, headers=unlocked(user), **kw)
 
 
 async def ok(client: AsyncClient, user: dict[str, Any], method: str, path: str = "", body: Any = None) -> Any:
@@ -285,16 +290,18 @@ async def test_categories_and_custom_fields_are_admin_controlled(
         ("GET", "/custom-fields", None),
         ("POST", "/custom-fields", {"key": "x_y", "label": "XY", "field_type": "TEXT"}),
         ("PUT", f"/custom-fields/{program['id']}", {"label": "P"}),
+        ("GET", "/categories", None),  # since D-030 the Personnel routes are Admin-only, reads included
     ):
         response = await call(registration_client, sa, method, path, body)
         assert response.status_code == 403, (method, path)
-    assert len(await ok(registration_client, sa, "GET", "/categories")) == 9  # Supervisors may read categories
 
 
 # --- Supervisor, Guard and Super Admin ---------------------------------------------------------------------------
 
 
-async def test_supervisors_get_read_only_basic_details(registration_client: AsyncClient, ucp: dict[str, Any]) -> None:
+async def test_supervisors_have_no_personnel_access(registration_client: AsyncClient, ucp: dict[str, Any]) -> None:
+    """Since decision D-030 the Personnel (Members) routes are Organization Admin only, reads included. (Restricted-area
+    access checks keep showing Supervisors basic columns: ``test_restricted_access.py``.)"""
     a, sa = ucp["a"], ucp["sa"]
     person = await register(
         registration_client,
@@ -305,29 +312,10 @@ async def test_supervisors_get_read_only_basic_details(registration_client: Asyn
         notes="Private note",
         department="IT",
     )
-    listing = await ok(registration_client, sa, "GET", "?q=bilal")
-    assert listing["total"] == 1
-    row = listing["items"][0]
-    assert row["full_name"] == "Bilal Ahmed" and row["email"] is None and row["phone"] is None
-    details = await ok(registration_client, sa, "GET", f"/{person['id']}")
-    assert set(details) == {
-        "id",
-        "personnel_id",
-        "external_id",
-        "full_name",
-        "category",
-        "department",
-        "designation",
-        "status",
-        "start_date",
-        "end_date",
-        "assigned_location",
-    }
-    text = (await call(registration_client, sa, "GET", f"/{person['id']}")).text
-    for private in ("Secret Street", "Private note", "03001112222", person["email"]):
-        assert private not in text
-    # Searching by email is an Admin feature; Supervisors cannot find people through it.
-    assert (await ok(registration_client, sa, "GET", f"?q={person['email']}"))["total"] == 0
+    for path in ("?q=bilal", f"/{person['id']}", "/fields", "/summary"):
+        refused = await call(registration_client, sa, "GET", path)
+        assert refused.status_code == 403, path
+        assert "Bilal" not in refused.text and "Secret Street" not in refused.text
     assert (await ok(registration_client, a, "GET", f"?q={person['email']}"))["total"] == 1
 
     cats = await category_ids(registration_client, a)
@@ -347,7 +335,7 @@ async def test_supervisors_get_read_only_basic_details(registration_client: Asyn
     )
     assert upload.status_code == 403
     photo = await call(registration_client, sa, "GET", f"/{person['id']}/photo")
-    assert photo.status_code == 403 and photo.json()["code"] == "PHOTO_REVIEW_ONLY"
+    assert photo.status_code == 403 and photo.json()["code"] == "PERSONNEL_ADMIN_ONLY"
     assert (await ok(registration_client, a, "GET", f"/{person['id']}"))["full_name"] == "Bilal Ahmed"
 
 
@@ -373,11 +361,11 @@ async def test_admin_photo_upload_view_and_remove(
     a = ucp["a"]
     person = await register(registration_client, a, "Photo Person")
     bad = await registration_client.put(
-        f"{P}/{person['id']}/photo", files={"file": ("x.gif", b"GIF89a....", "image/gif")}, headers=headers(a)
+        f"{P}/{person['id']}/photo", files={"file": ("x.gif", b"GIF89a....", "image/gif")}, headers=unlocked(a)
     )
     assert bad.status_code == 422 and bad.json()["code"] == "INVALID_PHOTO"
     up = await registration_client.put(
-        f"{P}/{person['id']}/photo", files={"file": ("p.jpg", JPEG, "image/jpeg")}, headers=headers(a)
+        f"{P}/{person['id']}/photo", files={"file": ("p.jpg", JPEG, "image/jpeg")}, headers=unlocked(a)
     )
     assert up.status_code == 200 and up.json()["has_photo"] is True
     got = await call(registration_client, a, "GET", f"/{person['id']}/photo")
@@ -396,11 +384,11 @@ async def test_campus_isolation_through_the_api(registration_client: AsyncClient
     a, b, sb = ucp["a"], ucp["b"], ucp["sb"]
     mine = await register(registration_client, a, "Campus A Person", external_id="A-1")
     await register(registration_client, b, "Campus B Person", external_id="B-1")
-    for user in (b, sb):
-        listing = await ok(registration_client, user, "GET", "?q=campus")
-        assert [i["full_name"] for i in listing["items"]] == ["Campus B Person"]
-        assert (await ok(registration_client, user, "GET", "?q=A-1"))["total"] == 0
-        assert (await call(registration_client, user, "GET", f"/{mine['id']}")).status_code == 404
+    listing = await ok(registration_client, b, "GET", "?q=campus")
+    assert [i["full_name"] for i in listing["items"]] == ["Campus B Person"]
+    assert (await ok(registration_client, b, "GET", "?q=A-1"))["total"] == 0
+    assert (await call(registration_client, b, "GET", f"/{mine['id']}")).status_code == 404
+    assert (await call(registration_client, sb, "GET", "?q=campus")).status_code == 403  # Admin-only (D-030)
     cats_b = await category_ids(registration_client, b)
     for method, path, body in (
         ("PUT", f"/{mine['id']}", {"full_name": "Hijack", "category_id": cats_b["OTHER"]}),

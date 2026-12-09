@@ -16,8 +16,51 @@ exported by `ml_training/export` (ONNX + manifest). They are tested with tiny ge
 trained yet, so no accuracy claim exists. Modules are switched on independently (`CV_ENABLE_*`);
 `CV_DEVICE=auto` picks TensorRT, then CUDA, then CPU.
 
-**Not built:** face recognition, unauthorized-area logic, RTSP input. A track ID is local to one
-camera and is never a person's identity; a Re-ID band is never a confirmed identity.
+**Serving fixes (decision D-031, 2026-12-08; no model trained, no GPU used):**
+- **Person detection, two formats:** the pretrained YOLOX-Tiny stays the default and the fallback; a fine-tuned
+  **YOLO11 person model at 640×640** (`ml_training/configs/human_yolo.yaml` → `<name>.onnx` + `manifest.json`) is
+  served when `CV_HUMAN_MANIFEST` names it (`UltralyticsHumanDetector`: centred letterbox 114, RGB, 1/255,
+  class-aware NMS, the manifest's calibrated `score_person`). If it cannot be loaded, the worker logs why and falls
+  back to YOLOX-Tiny.
+- **ByteTrack tracks persons only** (`PersonOnlyTracker`); weapon and fight detections pass through untracked.
+- **Thresholds from the manifests:** each model's calibrated `score_<label>` / `violence_probability` feeds the
+  event rules (`CV_CLASS_THRESHOLDS` still wins). A knife at 0.55 alerts when the calibrated knife threshold is
+  0.5, even if the global threshold is higher.
+- **Per-camera settings** from the campus AI configuration: `confidence_threshold` (default for labels without a
+  calibrated value), `frame_sample_fps` and `detection_cooldown_seconds` (kept below Core API's merge window).
+- **Fight confirmation counts distinct clips:** the same clip result repeated on several frames is one
+  observation. Live frames are resampled to the manifest's `target_fps` by timestamp and letterboxed exactly as in
+  training.
+- **Face recognition** (D-030) now finds faces with a **YuNet** face detector, aligns them on the 5 landmarks
+  (ArcFace template), skips faces smaller than `CV_FACE_MIN_PIXELS` (40) or not frontal, and reports
+  `UNDETERMINED` when no usable face is visible. Only `UNKNOWN` raises a restricted-area event.
+- **Reported modules** are the ones actually loaded, not merely allowed.
+
+**Detection snapshots and detector metadata (decision D-032, 2026-12-08):**
+- **When:** the worker runs with `--storage-root` and the AI-configuration watcher (`CV_SERVICE_TOKEN`).
+- **What is written:** for every event the rules emit, `SnapshotCapturer` writes **one** compact JPEG of the
+  triggering frame to `live/<organization>/<campus>/<camera>/snapshots/<detection id>.jpg`:
+  - `CV_SNAPSHOT_JPEG_QUALITY`, default 80;
+  - longest side at most `CV_SNAPSHOT_MAX_SIDE`, default 1280;
+  - typically 50–150 KB.
+- **What the detection payload carries:**
+  - `snapshot_ref`;
+  - `model_version`: `<name>-<version>` of the manifest that produced the label; a restricted-area event carries the
+    person model;
+  - `bbox` `{x1, y1, x2, y2, frame_width, frame_height}`: in pixels of the stored image, scaled with it and clamped;
+  - `raw_label`.
+- **Storage rules:**
+  - The write is atomic and never overwrites an existing file (a resent detection).
+  - The file is removed again when Core API creates no alert from it (REPEATED, DUPLICATE, refused or undelivered).
+  - A failed write never blocks the alert.
+- **Expiry:** Core API keeps the snapshot for 24 hours (30 days when an operator gives a `CONFIRMED_THREAT` /
+  `FALSE_ALARM` verdict). The storage retention daemon then erases it hourly. "Save to Permanent Vault" makes an
+  independent copy in the `evidence/` tier.
+- **Retraining:** done by hand and offline only, with `ml_training/export_hitl_feedback.py`. The worker never
+  learns online.
+
+**Not built:** RTSP input. A track ID is local to one camera and is never a person's identity; a Re-ID band is
+never a confirmed identity.
 
 ## Data flow
 
@@ -141,7 +184,7 @@ the module on:
 
 | Module | Switch | Model settings | What it emits |
 |---|---|---|---|
-| Person detection + tracking | `CV_ENABLE_HUMAN_TRACKING` (default on) | `CV_HUMAN_MODEL_SPEC` … | `person` tracks (never alerts) |
+| Person detection + tracking | `CV_ENABLE_HUMAN_TRACKING` (default on) | `CV_HUMAN_MODEL_SPEC` (YOLOX-Tiny, default and fallback), `CV_HUMAN_MANIFEST` (fine-tuned YOLO11 at 640, optional), `CV_HUMAN_SCORE_THRESHOLD` / `CV_HUMAN_NMS_IOU` (overrides) | `person` tracks (never alerts) |
 | Weapon detection | `CV_ENABLE_WEAPON_DETECTION` | `CV_WEAPON_MANIFEST`, `CV_WEAPON_DEFAULT_THRESHOLD`, `CV_WEAPON_CLASS_THRESHOLDS` (JSON, overrides the manifest's calibrated per-class values), `CV_WEAPON_NMS_IOU` | `handgun`, `knife` … detections → `WEAPON` alerts (HIGH) through the rules' class map |
 | Fight / violence | `CV_ENABLE_FIGHT_DETECTION` | `CV_FIGHT_MANIFEST`, `CV_FIGHT_INFER_EVERY` (classify every N sampled frames once the 16-frame buffer is full), `CV_FIGHT_MIN_REPORT_PROBABILITY` | a whole-frame `fight_violence` detection with the latest clip probability → `FIGHT_VIOLENCE` alerts (HIGH); confirmation and cooldown as for any label |
 | Cross-camera Re-ID | `CV_ENABLE_REID` (needs human tracking and `--campus-id`) | `CV_REID_MANIFEST`, `CV_REID_WINDOW_SECONDS` (600), `CV_REID_EVERY_N_FRAMES` (5), `CV_REID_TOP_K`, `CV_REID_LIKELY_THRESHOLD` / `CV_REID_UNCERTAIN_THRESHOLD` (override the manifest's calibrated bands), `CV_REID_OBSERVATIONS_PATH` (JSONL), `CV_REID_USE_FAISS` | `ReIdObservation` records: track, cross-camera candidates with cosine similarity and band |
@@ -157,8 +200,10 @@ in memory) and summarised in the report; they are never sent to the alert intake
 pass the quality filter (size, aspect, confidence, sharpness, not touching the frame edge) are
 embedded, and one running-mean embedding is kept per track.
 
-**Frame rate:** the fight model is trained on clips sampled at the manifest's `target_fps` (8 by
-default); keep `CV_SAMPLE_FPS` close to it. The adapter warns when they differ by more than 25 %.
+**Frame rate:** the fight model is trained on clips sampled at the manifest's `target_fps` (5 by
+default, the same as `CV_SAMPLE_FPS`). The adapter keeps a timestamped buffer and picks, for each clip
+position, the frame nearest to the training spacing, so a 16-frame clip always spans the trained time.
+It warns when the camera samples below 75 % of `target_fps`, because frames would then repeat.
 
 ## Configure and run
 
@@ -182,10 +227,13 @@ CV_API_BASE_URL=http://127.0.0.1:8000 CV_DETECTION_INGEST_TOKEN=... \
   ```
 - **`--detector yolox-human`:** the real person detector. Settings:
   - `CV_HUMAN_MODEL_SPEC` (default `weights/yolox_tiny.model.json`);
-  - `CV_HUMAN_SCORE_THRESHOLD` (0.35) and `CV_HUMAN_NMS_IOU` (0.45);
+  - `CV_HUMAN_MANIFEST` (optional): a fine-tuned YOLO11 person model; YOLOX-Tiny is used if it fails to load;
+  - `CV_HUMAN_SCORE_THRESHOLD` and `CV_HUMAN_NMS_IOU`: overrides (defaults: YOLOX 0.35 / 0.45, YOLO11 the
+    manifest's calibrated values);
   - `CV_DEVICE` (cpu | cuda | tensorrt | auto = TensorRT → CUDA → CPU; a missing provider is an error).
 - **`--detector synthetic --script script.json`:** the test-only detector.
-- **`CV_TRACKER`:** `auto` (default) picks ByteTrack for real models and IoU for the synthetic one.
+- **`CV_TRACKER`:** `auto` (default) picks ByteTrack for real models and IoU for the synthetic one. ByteTrack
+  tracks `person` detections only; other labels pass through untracked.
   ByteTrack's own settings start with `CV_BYTETRACK_` (high 0.5, low 0.1, new track 0.6,
   max lost frames 30).
 
@@ -221,6 +269,9 @@ events, rule counters, mean detector time and processing FPS.
 `[{"from_frame": 10, "to_frame": 124, "label": "weapon", "confidence": 0.9, "box": [x1, y1, x2, y2]}]`.
 
 ## Tests
+
+**Current total (2026-12-08, D-032): 127 passed**, including `test_evidence_snapshots.py` (6) and
+`test_serving_fixes.py` (D-031). The history below is from 2026-11-15.
 
 **cv_inference: 75 tests**, run with `cd backend/services/cv_inference && ../../.venv/bin/python -m pytest -q`.
 Result on 2026-11-15: 75 passed, 0 skipped (57 on 2026-10-31 + 18 for the new modules). By kind:
@@ -274,7 +325,8 @@ The person tests use one portrait only, so **accuracy on real CCTV is still unme
 - **Not built:**
   - clip buffering for `ClipDetector` (fight/violence);
   - Re-ID embeddings;
-  - snapshot or clip evidence (`snapshot_ref` is not sent);
+  - clip evidence at detection time (since D-032 one snapshot JPEG per alert is written and `snapshot_ref` is
+    sent; clips are cut from routine recordings on demand);
   - face recognition.
 - **Tracker:** ByteTracker uses motion and overlap only, no appearance. It can swap IDs when people
   cross closely, and it restarts a track after a long occlusion (more than 30 sampled frames). At

@@ -1,10 +1,14 @@
-"""A CCTV camera of one campus (requirements Section 13; decision D-012).
+"""A CCTV camera of one campus (requirements Section 13; decisions D-012 and D-029).
 
-- **Camera ID:** the system-generated ``id``.
-- **Location:** at most one building, floor or area of the same campus (migration 0013).
-  "Indoor" or "outdoor" follows from the building's kind, so it is not stored twice.
-- **Stream URL:** optional, so a camera can be registered before the equipment is connected. It
-  must never contain a user name or password; no secure credential storage exists yet.
+- **Two IDs (D-029):** the internal ``id`` (UUID) is permanent: alerts, recordings, evidence, incidents, Re-ID
+  observations and audit records stay linked to it. Users see the location-based Camera ID ``camera_code``
+  (``SEN-F02-BP-001``), which exists only while the camera is ``ASSIGNED``.
+- **Inventory (D-029):** a camera is registered one at a time as ``UNASSIGNED`` by its MAC address (canonical
+  ``AA:BB:CC:DD:EE:FF``, unique per campus). Only cameras created before D-029 may lack a MAC address.
+- **Location:** ``ASSIGNED`` cameras have exactly one building, floor or area of the same campus (migration 0013);
+  ``UNASSIGNED`` cameras have none. "Indoor" or "outdoor" follows from the building's kind.
+- **Stream URL:** never contains a user name or password; no secure credential storage exists. Cameras created
+  before D-029 may have none.
 """
 
 import ipaddress
@@ -22,6 +26,19 @@ from src.domain.value_objects.location_path import LocationPath
 class ConnectionType(StrEnum):
     RTSP = "RTSP"
     ONVIF = "ONVIF"
+
+
+class AssignmentStatus(StrEnum):
+    UNASSIGNED = "UNASSIGNED"
+    ASSIGNED = "ASSIGNED"
+
+
+class AssignmentAction(StrEnum):
+    """One entry of the Camera Assignment / ID History (D-029)."""
+
+    ASSIGNED = "ASSIGNED"  # UNASSIGNED → ASSIGNED: the new Camera ID and location
+    UNASSIGNED = "UNASSIGNED"  # ASSIGNED → UNASSIGNED: the archived Camera ID and location
+    REASSIGNED = "REASSIGNED"  # new Camera ID and location; the replaced ones in ``previous_*``
 
 
 _SCHEMES = {ConnectionType.RTSP: ("rtsp", "rtsps"), ConnectionType.ONVIF: ("http", "https")}
@@ -84,6 +101,13 @@ class Camera:
     location: LocationPath | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    mac_address: str | None = None
+    assignment_status: AssignmentStatus = AssignmentStatus.UNASSIGNED
+    camera_code: str | None = None
+
+    @property
+    def assigned(self) -> bool:
+        return self.assignment_status is AssignmentStatus.ASSIGNED
 
     @property
     def environment(self) -> str | None:
@@ -91,3 +115,28 @@ class Camera:
         if self.location is None:
             return None
         return "OUTDOOR" if self.location.building_kind == "OUTDOOR_PERIMETER" else "INDOOR"
+
+
+@dataclass(frozen=True, slots=True)
+class AssignmentRecord:
+    """An immutable entry of a camera's Camera Assignment / ID History (D-029). Locations are kept as IDs and as
+    the path people read at that time, so the entry stays readable if a place is later renamed or removed."""
+
+    id: UUID
+    camera_id: UUID
+    mac_address: str | None
+    action: AssignmentAction
+    camera_code: str
+    building_id: UUID | None
+    floor_id: UUID | None
+    area_id: UUID | None
+    location_label: str
+    previous_camera_code: str | None = None
+    previous_building_id: UUID | None = None
+    previous_floor_id: UUID | None = None
+    previous_area_id: UUID | None = None
+    previous_location_label: str | None = None
+    acted_by: UUID | None = None
+    acted_by_name: str | None = None
+    acted_by_role: str | None = None
+    acted_at: datetime | None = None

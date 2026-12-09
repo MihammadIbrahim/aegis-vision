@@ -1,5 +1,8 @@
 """Evaluate a chatbot model (or the deterministic baseline) on the test split (decision D-027).
 
+Every test record is phrased with a template held out from training; ``by_style`` splits the metrics into English,
+Roman Urdu / English code-mixed and noisy (typo) questions.
+
 Backends:
 * ``deterministic``        the runtime's rule-based planner (the baseline every model must beat); phrasing = facts
 * ``ollama``               a local Ollama model, e.g. ``--model cctv-assistant`` after ``export_to_ollama``
@@ -121,11 +124,17 @@ def main(argv: list[str] | None = None) -> int:
         outputs = hf_outputs(records, args.model, args.adapter, args.max_new_tokens)
     else:
         outputs = asyncio.run(model_outputs(records, args.backend, args))
+    styles = sorted({r.get("style", "english") for r in records})
     report = {
         "backend": args.backend,
         "model": args.model,
         "records": len(records),
         "metrics": evaluate(records, outputs, now, tz),
+        # english | code_mixed (Roman Urdu / English) | noisy (typos): every test phrasing is a held-out template
+        "by_style": {
+            style: evaluate([r for r in records if r.get("style", "english") == style], outputs, now, tz)
+            for style in styles
+        },
     }
     text = json.dumps(report, indent=2)
     print(text)

@@ -2,9 +2,16 @@
 
 ``PUSH_DELIVERY_MODE=fcm`` uses the Firebase Cloud Messaging HTTP v1 API with a service-account key: a JWT signed
 with the key (RS256) is exchanged for a short-lived OAuth access token, which is cached until shortly before it
-expires. Messages go to Android phones as high-priority notifications on the Guard app's ``security-alarm`` channel.
-Live delivery needs a Firebase project and a development build of the app with ``google-services.json``; it has not
-been tested against Firebase from this repository.
+expires.
+
+* Alert pushes (``PushMessage.data_only``) are **high-priority data-only** messages: no ``notification`` block, so
+  Android hands them to the Guard app even when it is killed or the phone is locked. The app's background handler
+  then rings a looping alarm (``FLAG_INSISTENT``, alarm audio) on its ``security-alarm`` channel until the Guard
+  acknowledges.
+* Other pushes stay high-priority notifications on that channel, shown by Android itself.
+
+Live delivery needs the Firebase project's service-account key and a development build of the app with
+``google-services.json``.
 """
 
 import json
@@ -104,24 +111,7 @@ class FcmPushSender:
         bearer = await self._bearer()
         if bearer is None:
             return PushOutcome.FAILED
-        payload = {
-            "message": {
-                "token": token,
-                "notification": {"title": message.title, "body": message.body},
-                "data": message.data,
-                "android": {
-                    "priority": "HIGH",
-                    "ttl": "300s",
-                    "notification": {
-                        "channel_id": message.channel_id,
-                        "sound": "alarm",
-                        "notification_priority": "PRIORITY_MAX",
-                        "visibility": "PUBLIC",
-                        "default_vibrate_timings": True,
-                    },
-                },
-            }
-        }
+        payload = {"message": message_payload(token, message)}
         try:
             async with self._client() as client:
                 response = await client.post(
@@ -140,6 +130,32 @@ class FcmPushSender:
             return PushOutcome.INVALID_TOKEN
         logger.warning("FCM send refused: HTTP %s", response.status_code)
         return PushOutcome.FAILED
+
+
+def message_payload(token: str, message: PushMessage) -> dict[str, object]:
+    """The FCM v1 ``message`` object. Data-only alarms carry no ``notification`` block at any level."""
+    if message.data_only:
+        return {
+            "token": token,
+            "data": message.data,
+            "android": {"priority": "HIGH", "ttl": "300s"},
+        }
+    return {
+        "token": token,
+        "notification": {"title": message.title, "body": message.body},
+        "data": message.data,
+        "android": {
+            "priority": "HIGH",
+            "ttl": "300s",
+            "notification": {
+                "channel_id": message.channel_id,
+                "sound": "alarm",
+                "notification_priority": "PRIORITY_MAX",
+                "visibility": "PUBLIC",
+                "default_vibrate_timings": True,
+            },
+        },
+    }
 
 
 def _is_dead_token(response: httpx.Response) -> bool:

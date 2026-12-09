@@ -1,14 +1,15 @@
-import { Maximize2, VideoOff } from "lucide-react";
+import { Maximize2, ScanFace, VideoOff } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { ApiError } from "../../../api/client";
 import { Button, StatusBadge } from "../../../components/ui";
 import { formatDateTime, formatLocationPath } from "../../../lib/format";
-import { aiConfig, SHORT_LABELS, type ModuleKey, type Overlay } from "../../ai-config/api";
+import { aiConfig, SHORT_LABELS, type ModuleKey, type Overlay, type OverlayDetection } from "../../ai-config/api";
 import type { Alert } from "../../alerts";
 import { live } from "../api";
 import { statusHint } from "../labels";
 import type { MonitoredCamera } from "../types";
+import { CameraIdLabel } from "../../cameras/components/CameraIdLabel";
 
 /** How often the newest frame is fetched (the API serves the ingestion service's latest JPEG). */
 export const FRAME_INTERVAL_MS = 1000;
@@ -22,13 +23,18 @@ type Connection = "connecting" | "live" | "error";
  * Alert badges come from the camera's **open alerts** (weapon, fight / violence, restricted area). With
  * `showOverlay`, the vision worker's newest detections are drawn on the picture (boxes, track IDs,
  * confidence, capture time) and the modules it reports running are listed; when the worker publishes
- * nothing recent, the tile says so instead of drawing old boxes (D-024, Live items 16–22). */
+ * nothing recent, the tile says so instead of drawing old boxes (D-024, Live items 16–22).
+ *
+ * Known / Unknown recognition (D-030): a recognised member's box shows only the Member ID ("ID: 12"), anyone else
+ * "UNKNOWN"; the tile shows the camera's live `Known: X | Unknown: Y` counter and, with `recognition`, a switch for
+ * this camera. */
 export function LiveTile({
   item,
   alerts = [],
   onFullscreen,
   interval = FRAME_INTERVAL_MS,
   showOverlay = false,
+  recognition,
 }: {
   item: MonitoredCamera;
   /** Open alerts of this camera (any status but Resolved / Dismissed). */
@@ -37,6 +43,8 @@ export function LiveTile({
   interval?: number;
   /** Draw the AI detections of the camera's vision worker. */
   showOverlay?: boolean;
+  /** This camera's Known / Unknown recognition switch (D-030); absent when the caller cannot change it. */
+  recognition?: { on: boolean; available: boolean; onToggle: () => void };
 }) {
   const [url, setUrl] = useState<string | null>(null);
   const [connection, setConnection] = useState<Connection>("connecting");
@@ -112,8 +120,20 @@ export function LiveTile({
       <figcaption>
         <strong>{c.display_name}</strong>
         <span className="muted small">{where}</span>
-        <span className="mono muted small">{c.id}</span>
+        <CameraIdLabel code={c.camera_code} id={c.id} />
         {item.status.state !== "ONLINE" && <span className="muted small">{statusHint(item.status)}</span>}
+        {recognition && (
+          <label className="checkbox small" title={recognition.available ? undefined : "Face recognition is not available for this campus or camera"}>
+            <input
+              type="checkbox"
+              checked={recognition.on}
+              disabled={!recognition.available}
+              onChange={recognition.onToggle}
+              aria-label={`Known / Unknown recognition on ${c.display_name}`}
+            />
+            <ScanFace className="icon" aria-hidden="true" /> Recognition
+          </label>
+        )}
       </figcaption>
     </figure>
   );
@@ -150,10 +170,19 @@ function useOverlay(cameraId: string, enabled: boolean, interval: number): Overl
 
 const THREAT_TEXT: Record<string, string> = { weapon_detection: "Weapon in view", fight_detection: "Fight in view" };
 
-function moduleClass(module: string | null): string {
-  if (module === "weapon_detection") return "is-weapon";
-  if (module === "fight_detection") return "is-fight";
+function moduleClass(d: OverlayDetection): string {
+  if (d.identity === "KNOWN") return "is-known";
+  if (d.identity === "UNKNOWN") return "is-unknown";
+  if (d.module === "weapon_detection") return "is-weapon";
+  if (d.module === "fight_detection") return "is-fight";
   return "is-person";
+}
+
+/** The label above a box: a recognised member shows only the Member ID; no name or other details (D-030). */
+export function detectionText(d: OverlayDetection): string {
+  if (d.identity === "KNOWN") return `ID: ${d.member_id ?? d.member_number ?? "?"}`;
+  if (d.identity === "UNKNOWN") return "UNKNOWN";
+  return `${d.label}${d.track_id !== null ? ` #${d.track_id}` : ""}${d.confidence !== null ? ` ${Math.round(d.confidence * 100)}%` : ""}`;
 }
 
 /** Boxes drawn in the frame's own coordinates; `meet` scaling matches the picture's object-fit: contain. */
@@ -166,10 +195,10 @@ export function DetectionLayer({ overlay }: { overlay: Overlay }) {
     <svg className="detection-layer" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label={`${overlay.detections.length} AI detection${overlay.detections.length === 1 ? "" : "s"}`}>
       {overlay.detections.map((d, n) => {
         const [x1, y1, x2, y2] = d.box;
-        const text = `${d.label}${d.track_id !== null ? ` #${d.track_id}` : ""}${d.confidence !== null ? ` ${Math.round(d.confidence * 100)}%` : ""}`;
+        const text = detectionText(d);
         const labelY = y1 * h > font * 1.4 ? y1 * h - font * 0.35 : y1 * h + font * 1.1;
         return (
-          <g key={`${d.track_id ?? "x"}-${n}`} className={`detection ${moduleClass(d.module)}`}>
+          <g key={`${d.track_id ?? "x"}-${n}`} className={`detection ${moduleClass(d)}`}>
             <rect x={x1 * w} y={y1 * h} width={Math.max(0, (x2 - x1) * w)} height={Math.max(0, (y2 - y1) * h)} rx={4} vectorEffect="non-scaling-stroke" />
             <text x={x1 * w + 4} y={labelY} fontSize={font}>
               {text}
@@ -192,6 +221,11 @@ function OverlayBadges({ overlay }: { overlay: Overlay }) {
   const threats = [...new Set(overlay.detections.map((d) => d.module).filter((m): m is string => m !== null && m in THREAT_TEXT))];
   return (
     <>
+      {overlay.recognition && (
+        <span className="badge tone-normal" aria-label={`Known ${overlay.known_count ?? 0}, Unknown ${overlay.unknown_count ?? 0}`}>
+          Known: {overlay.known_count ?? 0} | Unknown: {overlay.unknown_count ?? 0}
+        </span>
+      )}
       {threats.map((m) => (
         <span key={m} className="badge tone-critical">
           {THREAT_TEXT[m]}

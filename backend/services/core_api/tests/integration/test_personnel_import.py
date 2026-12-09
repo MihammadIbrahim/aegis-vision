@@ -17,11 +17,11 @@ from tests.conftest import DETECTION_TOKEN, DatabaseUrls, _client_for
 from tests.fakes import FakeEmailSender
 from tests.integration.test_ownership_and_deletion import (
     count,
-    headers,
     one,
     ucp,  # noqa: F401  (a fixture, used by name)
 )
 from tests.integration.test_personnel import register
+from tests.integration.test_personnel import unlocked as headers  # every import route needs the unlock (D-030)
 
 IMPORTS = "/api/v1/personnel-imports"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

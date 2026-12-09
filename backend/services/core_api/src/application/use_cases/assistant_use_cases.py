@@ -18,7 +18,7 @@ from assistant_engine import AssistantEngine
 from assistant_engine.guardrails import redact
 
 from src.domain.entities.user import User
-from src.domain.exceptions.domain_errors import Conflict, NotFound
+from src.domain.exceptions.domain_errors import Conflict, NotFound, ValidationFailed
 from src.infrastructure.database.repositories.assistant_repository import (
     MessageRow,
     SessionRow,
@@ -104,6 +104,21 @@ class AssistantService:
             raise NotFound("Chat session not found.", code="ASSISTANT_SESSION_NOT_FOUND")
         await self._audit.record(self._actor, "ASSISTANT_SESSION_DELETED", _TARGET, session_id, {})
         await self._tx.commit()
+
+    async def feedback(self, message_id: UUID, feedback: str | None) -> MessageRow:
+        """Thumbs up / down (or cleared) on one of the caller's own answers (decision D-032). Stored only for the
+        offline, admin-run export (``export_hitl_feedback.py chatbot``); the assistant never learns online."""
+        if feedback not in (None, "UP", "DOWN"):
+            raise ValidationFailed("Feedback must be UP, DOWN or null.", code="INVALID_FEEDBACK")
+        message = await self._repo.set_feedback(message_id, feedback)
+        if message is None:
+            raise NotFound("Answer not found.", code="ASSISTANT_MESSAGE_NOT_FOUND")
+        await self._audit.record(
+            self._actor, "ASSISTANT_FEEDBACK", _TARGET, message.session_id,
+            {"message_id": str(message_id), "feedback": feedback},
+        )  # fmt: skip
+        await self._tx.commit()
+        return message
 
     async def ask(self, session_id: UUID, question: str) -> Exchange:
         session = await self._repo.session(session_id)

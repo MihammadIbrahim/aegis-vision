@@ -1,9 +1,10 @@
-import { Bot, Database, Info, Link2, ShieldAlert, TriangleAlert, User } from "lucide-react";
+import { Bot, Database, Info, Link2, ShieldAlert, ThumbsDown, ThumbsUp, TriangleAlert, User } from "lucide-react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 
 import { formatDateTime } from "../../../lib/format";
-import { ENTITY_LABEL, providerText } from "../api";
-import type { AssistantMessage, Block } from "../types";
+import { assistantApi, ENTITY_LABEL, providerText } from "../api";
+import type { AssistantMessage, Block, MessageFeedback } from "../types";
 
 function BlockView({ block }: { block: Block }) {
   if (block.type === "notice") {
@@ -91,6 +92,57 @@ function BlockView({ block }: { block: Block }) {
 
 /** One message of the conversation. Assistant answers show the grounded text, structured blocks, clickable
  * references, the tools and queries used, a missing-data banner and the decision-support notice. */
+/** Thumbs on an answer (decision D-032). Clicking the active thumb clears it. Stored only for the offline, admin-run
+ * export; the assistant never learns from it on its own. */
+function AnswerFeedback({ message }: { message: AssistantMessage }) {
+  const [value, setValue] = useState<MessageFeedback | null>(message.user_feedback ?? null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function choose(next: MessageFeedback) {
+    const wanted = value === next ? null : next;
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = await assistantApi.feedback(message.id, wanted);
+      setValue(saved.user_feedback ?? null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="ai-feedback" role="group" aria-label="Was this answer helpful?">
+      {(
+        [
+          ["UP", ThumbsUp, "Helpful"],
+          ["DOWN", ThumbsDown, "Not helpful"],
+        ] as const
+      ).map(([key, Icon, label]) => (
+        <button
+          key={key}
+          type="button"
+          className={`ai-feedback-btn${value === key ? " is-active" : ""}`}
+          aria-pressed={value === key}
+          aria-label={label}
+          title={label}
+          disabled={busy}
+          onClick={() => void choose(key)}
+        >
+          <Icon className="icon" aria-hidden="true" />
+        </button>
+      ))}
+      {error && (
+        <span className="small text-danger" role="alert">
+          {error}
+        </span>
+      )}
+    </div>
+  );
+}
+
 export function MessageView({ message, safetyNote }: { message: AssistantMessage; safetyNote?: string }) {
   if (message.role === "USER") {
     return (
@@ -136,6 +188,7 @@ export function MessageView({ message, safetyNote }: { message: AssistantMessage
                   <Link className="ai-citation" to={c.route}>
                     <span className="ai-citation-kind">{ENTITY_LABEL[c.entity_type] ?? c.entity_type}</span>
                     {c.label}
+                    {c.entity_type === "CAMERA" && c.camera_code && <span className="mono small"> · {c.camera_code}</span>}
                   </Link>
                 </li>
               ))}
@@ -166,10 +219,13 @@ export function MessageView({ message, safetyNote }: { message: AssistantMessage
           {safetyNote ??
             "Decision support only: figures come from this campus's records; people and Re-ID matches must be verified by your staff."}
         </p>
-        <p className="muted small m-0">
-          <Info className="icon ai-inline-icon" aria-hidden="true" />
-          <time dateTime={message.created_at}>{formatDateTime(message.created_at)}</time>
-        </p>
+        <div className="ai-answer-foot">
+          <p className="muted small m-0">
+            <Info className="icon ai-inline-icon" aria-hidden="true" />
+            <time dateTime={message.created_at}>{formatDateTime(message.created_at)}</time>
+          </p>
+          <AnswerFeedback message={message} />
+        </div>
       </article>
     </li>
   );

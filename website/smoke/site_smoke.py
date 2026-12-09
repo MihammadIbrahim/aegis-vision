@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from operations_smoke import Org, detect
+from camera_flow import assign, register
 from personnel_smoke import PASSWORD, Api, check, results
 
 
@@ -83,29 +84,55 @@ def main() -> int:
     s, spare = api.call("POST", f"/locations/buildings/{block['id']}/areas",
                         {"name": "Spare", "floor_id": None, "boundary_direction": None, "boundary_name": None, "boundary_side": None}, sup)
 
-    # --- Cameras: Admins and Supervisors ----------------------------------------------------------------
+    # --- Cameras: inventory, Generate ID → Assign, search, Reassign, Unassign, history (D-012, D-029) -------------
     where = {"building_id": block["id"], "floor_id": ground["id"], "area_id": room["id"]}
-    cam_body = {"display_name": "Gate Camera", "connection_type": "RTSP", "stream_url": "rtsp://admin:secret@10.0.0.5:554/s1", "location": where}
+    cam_body = {"mac_address": "a4-14-37-2b-9c-01", "connection_type": "RTSP", "stream_url": "rtsp://admin:secret@10.0.0.5:554/s1",
+                "display_name": "Gate Camera"}
     s, refused = api.call("POST", "/cameras", cam_body, sup)
     check(s == 422 and refused.get("code") == "STREAM_CREDENTIALS_NOT_ALLOWED", "stream URL with credentials is refused")
     cam_body["stream_url"] = "rtsp://10.0.0.5:554/s1"
     s, cam = api.call("POST", "/cameras", cam_body, sup)
-    check(s == 201 and cam["environment"] == "INDOOR" and cam["location"]["area_name"] == "Server Room",
-          "Supervisor adds a camera with a location (POST /cameras {display_name, connection_type, stream_url, location})")
-    s, onvif = api.call("POST", "/cameras", {"display_name": "Fence Camera", "connection_type": "ONVIF",
-                                             "stream_url": "http://10.0.0.6/onvif", "location": {"building_id": fence["id"], "floor_id": None, "area_id": gate["id"]}}, a.admin)
-    check(s == 201 and onvif["environment"] == "OUTDOOR", "Admin adds an ONVIF camera on the perimeter (environment OUTDOOR)")
-    s, bare = api.call("POST", "/cameras", {"display_name": "Spare Camera", "connection_type": "RTSP", "stream_url": None, "location": None}, sup)
-    check(s == 201 and bare["location"] is None and bare["environment"] is None, "camera without URL or location")
-    s, dup = api.call("POST", "/cameras", {"display_name": "Gate Camera", "connection_type": "RTSP", "stream_url": None, "location": None}, sup)
+    check(s == 201 and cam["mac_address"] == "A4:14:37:2B:9C:01" and cam["assignment_status"] == "UNASSIGNED"
+          and cam["camera_code"] is None and cam["location"] is None and cam["ai_modules"] == [],
+          "Supervisor adds a camera to the inventory: MAC normalized, UNASSIGNED, no Camera ID, no AI (POST /cameras)")
+    s, dup = api.call("POST", "/cameras", {**cam_body, "mac_address": "A4:14:37:2B:9C:01", "display_name": "Other", "stream_url": "rtsp://10.0.0.9/x"}, sup)
+    check(s == 409 and dup.get("code") == "CAMERA_MAC_TAKEN", "the same MAC address twice in a campus is refused (409)")
+    s, bad = api.call("POST", "/cameras", {**cam_body, "mac_address": "A4:14:37-2B:9C:01", "stream_url": "rtsp://10.0.0.9/y"}, sup)
+    check(s == 422 and bad.get("code") == "INVALID_MAC_ADDRESS", "an invalid MAC address is refused (422)")
+    s, missing = api.call("POST", "/cameras", {"mac_address": "02:00:00:00:00:01", "connection_type": "RTSP", "location": where}, sup)
+    check(s == 422, "registration takes no location and needs a stream URL (422)")
+
+    s, generated = api.call("POST", "/cameras/generate-id", where, sup)
+    code = generated.get("camera_code") if s == 200 else None
+    # "Admin Block A" → ABA; the floor was renamed "Ground Floor" without a level above → FGRO; "Server Room" → SR.
+    check(code == "ABA-FGRO-SR-001", f"Generate ID for Admin Block A › Ground Floor › Server Room ({code})")
+    s, wrong = api.call("POST", f"/cameras/{cam['id']}/assign", {"location": where, "camera_code": "ABA-FGRO-SR-099"}, sup)
+    check(s == 409 and wrong.get("code") == "CAMERA_CODE_NOT_GENERATED", "an ID that was not generated is refused (409)")
+    s, cam = api.call("POST", f"/cameras/{cam['id']}/assign", {"location": where, "camera_code": code}, sup)
+    check(s == 200 and cam["assignment_status"] == "ASSIGNED" and cam["camera_code"] == code and cam["environment"] == "INDOOR"
+          and cam["location"]["area_name"] == "Server Room" and cam["ai_modules"] == [],
+          "Supervisor assigns it with the generated ID (POST /cameras/{id}/assign); no AI feature on")
+    fence_place = {"building_id": fence["id"], "floor_id": None, "area_id": gate["id"]}
+    s, onvif = register(api, a.admin, "Fence Camera", "ONVIF", "http://10.0.0.6/onvif")
+    s, onvif = assign(api, a.admin, onvif["id"], fence_place)
+    check(s == 200 and onvif["environment"] == "OUTDOOR" and onvif["camera_code"] == "NF-OUT-GAT-001",
+          f"Admin assigns an ONVIF camera on the perimeter: OUTDOOR, {onvif.get('camera_code')}")
+    s, bare = register(api, sup, "Spare Camera", url="rtsp://10.0.0.7/spare")
+    check(s == 201 and bare["location"] is None and bare["environment"] is None, "an unassigned camera has no location")
+    s, dup = api.call("POST", "/cameras", {"mac_address": "02:00:00:00:00:02", "connection_type": "RTSP", "stream_url": "rtsp://10.0.0.8/z",
+                                           "display_name": "Gate Camera"}, sup)
     check(s == 409 and dup.get("code") == "CAMERA_NAME_TAKEN", "duplicate camera name refused (409)")
 
     s, found = api.call("GET", "/cameras?q=gate", token=sup)
     check(s == 200 and {c["id"] for c in found} == {cam["id"]}, "search by name (GET /cameras?q=)")
-    s, found = api.call("GET", f"/cameras?q={cam['id'][:8]}", token=sup)
+    s, found = api.call("GET", "/cameras?q=a4-14-37-2b-9c-01", token=sup)
+    check(s == 200 and [c["id"] for c in found] == [cam["id"]], "search by MAC address with dashes, lower case")
+    s, found = api.call("GET", f"/cameras?q={code.lower()}", token=sup)
     check(s == 200 and [c["id"] for c in found] == [cam["id"]], "search by Camera ID")
     s, found = api.call("GET", "/cameras?q=10.0.0.6", token=sup)
     check(s == 200 and [c["id"] for c in found] == [onvif["id"]], "search by stream address")
+    s, found = api.call("GET", "/cameras?assignment_status=UNASSIGNED", token=sup)
+    check(s == 200 and [c["id"] for c in found] == [bare["id"]], "filter by status: UNASSIGNED")
     s, found = api.call("GET", f"/cameras?building_id={block['id']}&floor_id={ground['id']}", token=a.admin)
     check(s == 200 and [c["id"] for c in found] == [cam["id"]], "filter by building and floor (page URL)")
 
@@ -120,13 +147,26 @@ def main() -> int:
           and [g["guard_id"] for g in linked["guards"]] == [guard["guard_id"]], "linked cameras and Guards (GET /locations/areas/{id}/linked)")
     s, linked = api.call("GET", f"/locations/buildings/{block['id']}/linked", token=a.admin)
     check(s == 200 and len(linked["cameras"]) == 1, "linked at or below a building")
+    s, links = api.call("GET", "/locations/camera-links", token=sup)
+    check(s == 200 and {c["camera_code"] for c in links} == {code, "NF-OUT-GAT-001"}, "the Locations page lists Camera IDs")
+    s, body = api.call("PUT", f"/locations/camera-links/{bare['id']}", {"building_id": block["id"]}, sup)
+    check(s == 409 and body.get("code") == "CAMERA_ASSIGNMENT_WORKFLOW_REQUIRED", "camera locations change only with Assign (409)")
 
-    s, moved = api.call("PUT", f"/cameras/{bare['id']}", {"display_name": "Spare Camera 2", "connection_type": "ONVIF",
-                                                          "stream_url": "https://cam.example.org/onvif", "location": {"building_id": block["id"], "floor_id": None, "area_id": None}}, a.admin)
-    check(s == 200 and moved["location"]["level"] == "BUILDING", "edit camera and set a building location (PUT /cameras/{id})")
-    s, moved = api.call("PUT", f"/cameras/{bare['id']}", {"display_name": "Spare Camera 2", "connection_type": "ONVIF",
-                                                          "stream_url": "https://cam.example.org/onvif", "location": None}, sup)
-    check(s == 200 and moved["location"] is None, "location: null removes the location")
+    s, moved = assign(api, a.admin, bare["id"], {"building_id": block["id"]})
+    check(s == 200 and moved["location"]["level"] == "BUILDING" and moved["camera_code"] == "ABA-ALL-GEN-001",
+          "assign at building level: no-floor / no-area fallback ABA-ALL-GEN-001")
+    s, moved = assign(api, sup, bare["id"], {"building_id": block["id"], "floor_id": ground["id"]}, "reassign")
+    check(s == 200 and moved["camera_code"] == "ABA-FGRO-GEN-001", "Supervisor reassigns to the floor: a new Camera ID")
+    s, edited = api.call("PUT", f"/cameras/{bare['id']}", {"display_name": "Spare Camera 2", "connection_type": "ONVIF",
+                                                           "stream_url": "https://cam.example.org/onvif"}, a.admin)
+    check(s == 200 and edited["camera_code"] == "ABA-FGRO-GEN-001", "edit the details keeps the location and Camera ID (PUT /cameras/{id})")
+    s, moved = api.call("POST", f"/cameras/{bare['id']}/unassign", token=sup)
+    check(s == 200 and moved["location"] is None and moved["camera_code"] is None and moved["assignment_status"] == "UNASSIGNED",
+          "Supervisor unassigns it (POST /cameras/{id}/unassign)")
+    s, history = api.call("GET", f"/cameras/{bare['id']}/history", token=a.admin)
+    check(s == 200 and [(h["action"], h["camera_code"]) for h in history]
+          == [("UNASSIGNED", "ABA-FGRO-GEN-001"), ("REASSIGNED", "ABA-FGRO-GEN-001"), ("ASSIGNED", "ABA-ALL-GEN-001")]
+          and history[1]["previous_camera_code"] == "ABA-ALL-GEN-001", "the Camera ID history keeps every ID (GET /cameras/{id}/history)")
 
     # --- Removal ------------------------------------------------------------------------------------------
     s, busy = api.call("DELETE", f"/locations/areas/{room['id']}", token=sup)
@@ -149,11 +189,15 @@ def main() -> int:
     g_token = a.guard_sign_in(guard["guard_id"], g_email, "STATIONED")  # the Guard has a post (D-018)
     check(api.call("GET", "/locations", token=g_token)[0] == 403, "a Guard cannot open the location tree")
     check(api.call("GET", "/cameras", token=g_token)[0] == 403, "a Guard cannot list cameras")
+    check(api.call("GET", f"/cameras/{cam['id']}/history", token=g_token)[0] == 403, "… nor read a camera's history (403)")
+    check(api.call("POST", "/cameras/generate-id", where, g_token)[0] == 403, "… nor generate a Camera ID (403)")
     o = Org(api, args.outbox, "Site Other")
     check(api.call("GET", "/cameras", token=o.admin)[1] == [], "another organization sees no cameras")
     check(api.call("GET", "/locations", token=o.admin)[1] == [], "… and no locations")
-    check(api.call("PUT", f"/cameras/{cam['id']}", {"display_name": "X", "connection_type": "RTSP", "stream_url": None, "location": None}, o.admin)[0] == 404,
+    check(api.call("PUT", f"/cameras/{cam['id']}", {"display_name": "X", "connection_type": "RTSP", "stream_url": None}, o.admin)[0] == 404,
           "… cannot edit this camera (404)")
+    check(api.call("GET", f"/cameras/{cam['id']}/history", token=o.admin)[0] == 404, "… nor read its Camera ID history (404)")
+    check(api.call("POST", f"/cameras/{cam['id']}/unassign", token=o.admin)[0] == 404, "… nor unassign it (404)")
     check(api.call("DELETE", f"/locations/areas/{room['id']}", token=o.admin)[0] == 404, "… nor remove this area (404)")
 
     failed = [label for ok, label in results if not ok]

@@ -35,8 +35,6 @@ export const locations = {
   linked: (level: LocationLevel, id: string) => api<LinkedToLocation>(`/locations/${LEVEL_PATH[level]}/${id}/linked`),
   /** Cameras and Guards that have a location, campus-wide (Admins and Supervisors). */
   cameraLinks: () => api<LinkedCamera[]>("/locations/camera-links"),
-  linkCamera: (cameraId: string, body: LocationSelection) => api<LinkedCamera>(`/locations/camera-links/${cameraId}`, { method: "PUT", json: body }),
-  unlinkCamera: (cameraId: string) => api<void>(`/locations/camera-links/${cameraId}`, { method: "DELETE" }),
   guardAssignments: () => api<LinkedGuard[]>("/locations/guard-assignments"),
   assignGuard: (guardId: string, body: LocationSelection) =>
     api<LinkedGuard>(`/locations/guard-assignments/${encodeURIComponent(guardId)}`, { method: "PUT", json: body }),

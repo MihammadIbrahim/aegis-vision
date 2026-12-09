@@ -14,6 +14,9 @@ from collections.abc import Iterable
 from assistant_engine.guardrails import redact
 
 _CNIC = re.compile(r"\b\d{5}-\d{7}-\d\b")
+# Local numbers written with a separator ("0300-1234567", "042 35761234"): the guardrails' redact() only catches the
+# international and the unseparated forms (decision D-032, found while exporting rated answers).
+_LOCAL_PHONE = re.compile(r"(?<![\w-])0\d{2,4}[-\s]\d{6,8}\b")
 _STREET = re.compile(
     r"\b(?:house|h\.?\s?no\.?|flat|street|st\.|road|rd\.)\s*#?\s*[\w-]+(?:[ ,]+[\w-]+){0,4}", re.IGNORECASE
 )
@@ -22,6 +25,7 @@ _STREET = re.compile(
 def scrub(text: str, names: Iterable[str] = ()) -> str:
     """``text`` without contact details, identifiers, secrets or the given people's names."""
     text = _CNIC.sub("[cnic]", text)
+    text = _LOCAL_PHONE.sub("[phone]", text)
     text = redact(text)
     text = _STREET.sub("[address]", text)
     for name in sorted({n.strip() for n in names if n and len(n.strip()) >= 3}, key=len, reverse=True):

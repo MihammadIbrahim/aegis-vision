@@ -46,6 +46,7 @@ class CleanupReport:
     empty_dirs_removed: int = 0
     reid_observations_removed: int = 0
     chat_sessions_removed: int = 0  # AI chatbot sessions inactive past AI_CHAT_RETENTION_DAYS (D-027)
+    alert_snapshots_expired: int = 0  # temporary detector snapshots erased after 24 h staging (D-032)
     errors: list[str] = field(default_factory=list)
 
 

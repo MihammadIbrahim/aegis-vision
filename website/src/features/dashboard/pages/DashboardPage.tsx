@@ -98,7 +98,7 @@ function OperationsSections({ ops }: { ops: ReturnType<typeof useOperations> }) 
 export function AdminDashboard() {
   const summary = useAsync(() => dashboard.admin(), []);
   const ops = useOperations();
-  const people = useAsync(() => personnel.directory({ status: "ACTIVE", limit: 1, offset: 0 }), []);
+  const people = useAsync(() => personnel.summary(), []);
   if (!summary.data) return summary.error ? <ErrorState error={summary.error} onRetry={summary.reload} /> : <LoadingState />;
   const d = summary.data;
   return (
@@ -115,8 +115,8 @@ export function AdminDashboard() {
           label="Active personnel"
           icon={Contact}
           to="/personnel"
-          value={people.error ? "Unavailable" : people.data ? people.data.total : "…"}
-          hint="Personnel Directory"
+          value={people.error ? "Unavailable" : people.data ? people.data.total_members : "…"}
+          hint={people.data ? `Next Member ID ${String(people.data.next_id).padStart(2, "0")}` : "Personnel Directory"}
         />
         {d.summary.pending_campus_requests !== null && (
           <StatTile

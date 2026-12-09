@@ -1,4 +1,5 @@
-"""Migration 0033 (decision D-028) upgrades, downgrades to 0032 and upgrades again on its own scratch database: the
+"""Migration 0033 (decision D-028) upgrades (to 0033 itself: 0034 changes cameras without a location), downgrades to
+0032 and upgrades again on its own scratch database: the
 block table, the Supervisor-visibility columns, the camera defaults and the functions appear and disappear; cameras
 that existed before keep running exactly what they ran (a row with every module selected), new cameras run nothing;
 and only the platform role may call the platform functions."""
@@ -94,7 +95,7 @@ def test_0033_round_trips_and_keeps_existing_cameras_running(
     before = _camera_config(dsn, old_camera)
     assert before == (True, True, True, True, False)  # 0027: no row = every permitted module
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "0033")
     table, functions, columns, defaults = _state(dsn)
     assert table and functions == FUNCTIONS and columns == VISIBLE
     assert set(defaults.values()) == {"false"}
@@ -129,6 +130,6 @@ def test_0033_round_trips_and_keeps_existing_cameras_running(
     assert _camera_config(dsn, old_camera) == before
     assert _camera_config(dsn, new_camera) == before  # 0027 semantics again: no row = every permitted module
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "0033")
     table, functions, columns, defaults = _state(dsn)
     assert table and functions == FUNCTIONS and columns == VISIBLE and set(defaults.values()) == {"false"}

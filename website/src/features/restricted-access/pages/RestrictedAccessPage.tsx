@@ -4,7 +4,7 @@ import { useSearchParams } from "react-router-dom";
 import { useAuth } from "../../../auth/AuthContext";
 import { canManagePersonnel } from "../../../auth/permissions";
 import { ErrorState, PageHeader, StatusBadge } from "../../../components/ui";
-import { personnel, PersonnelSelector, type PersonnelBasic } from "../../personnel";
+import { personnel, PersonnelGate, PersonnelSelector, useUnlock, type PersonnelBasic, type PersonnelDetail } from "../../personnel";
 import { access } from "../api";
 import { AccessCheckForm } from "../components/AccessCheckForm";
 import { GrantForm } from "../components/GrantForm";
@@ -13,9 +13,36 @@ import { RestrictedAreasPanel } from "../components/RestrictedAreasPanel";
 import { areaLabel } from "../components/shared";
 import type { Grant, RestrictedArea } from "../types";
 
+function basicOf(detail: PersonnelDetail): PersonnelBasic {
+  const where = detail.location;
+  return {
+    ...detail,
+    assigned_location: where ? { building: where.building_name, floor: where.floor_name, area: where.area_name } : null,
+  };
+}
+
+/** For Supervisors, who cannot open Personnel records (D-030): the basic columns their grant list already shows. */
+function basicFromGrant(grant: Grant): PersonnelBasic {
+  const p = grant.personnel;
+  return {
+    id: p.id,
+    personnel_id: p.personnel_id,
+    external_id: null,
+    full_name: p.full_name,
+    category: { id: "", code: "", label: p.category },
+    department: p.department,
+    designation: null,
+    status: p.status === "INACTIVE" ? "INACTIVE" : "ACTIVE",
+    start_date: null,
+    end_date: null,
+    assigned_location: null,
+  };
+}
+
 export function RestrictedAccessPage() {
   const { session } = useAuth();
   const admin = canManagePersonnel(session?.role);
+  const unlock = useUnlock();
   const [params, setParams] = useSearchParams();
   const [areas, setAreas] = useState<RestrictedArea[]>([]);
   const [allAreas, setAllAreas] = useState<RestrictedArea[]>([]);
@@ -39,12 +66,22 @@ export function RestrictedAccessPage() {
       setPerson(null);
       return;
     }
-    personnel
-      .details(personId)
-      .then((p) => setPerson(p as PersonnelBasic))
+    // Personnel records are Admin-only behind the page unlock (D-030); Supervisors see the basic columns of the
+    // person's grants instead.
+    if (admin && unlock) {
+      personnel
+        .details(personId)
+        .then((p) => setPerson(basicOf(p)))
+        .catch(setError);
+    }
+    access
+      .personGrants(personId, admin && showRevoked)
+      .then((found) => {
+        setPersonGrants(found);
+        if (!admin) setPerson(found[0] ? basicFromGrant(found[0]) : null);
+      })
       .catch(setError);
-    access.personGrants(personId, admin && showRevoked).then(setPersonGrants).catch(setError);
-  }, [personId, admin, showRevoked]);
+  }, [personId, admin, showRevoked, unlock]);
   useEffect(loadPerson, [loadPerson]);
 
   const loadArea = useCallback(() => {
@@ -69,7 +106,16 @@ export function RestrictedAccessPage() {
         <div className="stack">
           <div className="card stack">
             <h2>Find a person</h2>
-            <PersonnelSelector onSelect={(p) => setParams({ personnel: p.id })} />
+            {admin ? (
+              <PersonnelGate compact>
+                <PersonnelSelector onSelect={(p) => setParams({ personnel: p.id })} />
+              </PersonnelGate>
+            ) : (
+              <p className="muted small">
+                Searching the personnel records is for Organization Admins. Choose a restricted area and open a person from the list of
+                people authorized there.
+              </p>
+            )}
           </div>
           {person && (
             <div className="card stack">
@@ -104,7 +150,15 @@ export function RestrictedAccessPage() {
                 </option>
               ))}
             </select>
-            {areaId && <GrantList caption="People authorized for this area" grants={areaGrants} admin={admin} onChange={refresh} />}
+            {areaId && (
+              <GrantList
+                caption="People authorized for this area"
+                grants={areaGrants}
+                admin={admin}
+                onChange={refresh}
+                onSelectPerson={(id) => setParams({ personnel: id })}
+              />
+            )}
           </div>
           {admin && <RestrictedAreasPanel areas={allAreas} onChange={refresh} />}
         </div>

@@ -501,6 +501,8 @@ td.break { @apply whitespace-normal min-w-48; overflow-wrap: anywhere; }
 .detection text { font-weight: 600; paint-order: stroke; stroke: rgb(0 0 0 / 0.75); stroke-width: 3px; fill: #ffffff; }
 .detection.is-weapon rect { stroke: #ff4d4f; }
 .detection.is-fight rect { stroke: #ffb020; }
+.detection.is-known rect { stroke: #3ddc84; stroke-width: 3; }
+.detection.is-unknown rect { stroke: #ff7a45; stroke-width: 3; stroke-dasharray: 6 3; }
 .detection-time { fill: #ffffff; paint-order: stroke; stroke: rgb(0 0 0 / 0.75); stroke-width: 3px; }
 
 /* --- Dashboard overview (decision D-024) --- */
@@ -654,6 +656,14 @@ td.break { @apply whitespace-normal min-w-48; overflow-wrap: anywhere; }
 .ai-args { @apply m-0 mt-1 p-2 rounded-md bg-surface text-xs overflow-x-auto max-h-48; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ai-safety { @apply m-0 flex items-start gap-1.5 text-xs text-fg-muted; }
 .ai-safety .icon, .ai-inline-icon { @apply size-3.5 shrink-0 align-[-2px]; }
+/* Decision D-032: thumbs on an answer. */
+.ai-answer-foot { @apply flex flex-wrap items-center justify-between gap-2; }
+.ai-feedback { @apply inline-flex items-center gap-1; }
+.ai-feedback-btn { @apply inline-flex items-center justify-center size-7 rounded-lg border border-border text-fg-muted bg-surface; }
+.ai-feedback-btn:hover:not(:disabled) { @apply bg-surface-hover text-fg; }
+.ai-feedback-btn.is-active { @apply text-on-primary bg-primary border-primary; }
+.ai-feedback-btn:disabled { @apply opacity-60; }
+.ai-feedback-btn .icon { @apply size-4; }
 .ai-chips { @apply flex gap-2 overflow-x-auto pb-1; scrollbar-width: thin; }
 .ai-chip { @apply shrink-0 px-3 py-1.5 rounded-full border border-border bg-surface text-xs text-fg-secondary cursor-pointer whitespace-nowrap; }
 .ai-chip:hover:not(:disabled) { @apply bg-surface-hover text-fg; }
@@ -687,3 +697,12 @@ td.break { @apply whitespace-normal min-w-48; overflow-wrap: anywhere; }
 .bulk-bar .count { @apply font-semibold; }
 .bulk-modes { @apply flex flex-wrap gap-x-4 gap-y-1; }
 .select-cell { width: 2.25rem; }
+
+/* Personnel page unlock and member counter (decision D-030) */
+.personnel-gate { @apply max-w-xl; }
+.personnel-gate h2 { @apply flex items-center gap-2; }
+.personnel-unlocked { @apply flex items-center gap-2 mb-3; }
+.member-summary { @apply grid grid-cols-3 gap-3 mb-4; }
+.member-summary > div { @apply bg-surface border border-border rounded-xl p-4 shadow-card; }
+.member-summary dt { @apply flex items-center gap-1 text-sm text-fg-muted; }
+.member-summary dd { @apply text-2xl font-semibold m-0; }

@@ -6,6 +6,8 @@ RETENTION_STORAGE_ROOT          CCTV_STORAGE_ROOT (shared disk); the daemon only
 RETENTION_INTERVAL_SECONDS      how often expired recordings are purged and the disk measured (default 300)
 RETENTION_BATCH_SIZE            expired segments handled per pass (default 500)
 RETENTION_SPOOL_MAX_AGE_SECONDS CV frame spool files older than this are removed (default 600)
+RETENTION_SNAPSHOT_PURGE_INTERVAL_SECONDS  how often the Core API erases expired 24-hour staging snapshots
+                                (decision D-032; default 3600 = hourly)
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ class RetentionSettings(BaseSettings):
     interval_seconds: float = Field(default=300.0, ge=5, le=86400)
     batch_size: int = Field(default=500, ge=1, le=5000)
     spool_max_age_seconds: float = Field(default=600.0, ge=10, le=86400)
+    snapshot_purge_interval_seconds: float = Field(default=3600.0, ge=60, le=86400)
     node_name: str = "primary"
 
     @property

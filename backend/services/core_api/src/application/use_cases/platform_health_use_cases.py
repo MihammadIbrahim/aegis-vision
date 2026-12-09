@@ -2,9 +2,11 @@
 
 Only what this installation can really measure is reported as measured: the Core API itself, the
 PostgreSQL database (latency, version, extensions, connection pool) and the campus media storage
-(reachable, writable, capacity). The decoupled services of the planned architecture (video ingestion,
-CV workers, RabbitMQ, object storage) are reported as ``NOT_DEPLOYED``: they expose no health endpoint
-yet, and the API never claims they are running. No history is kept, so there are no uptime percentages.
+(reachable, writable, capacity). The video ingestion service and the computer-vision workers are
+``OPERATIONAL`` while they report on cameras (camera status, AI worker status) within the last
+``WORKER_RECENT_SECONDS``; otherwise ``NOT_DEPLOYED``, with the time of their last report when there was one.
+RabbitMQ and object storage are not part of this installation (``NOT_DEPLOYED``). The API never claims a
+service runs without evidence. No history is kept, so there are no uptime percentages.
 """
 
 import os
@@ -18,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 OPERATIONAL, DEGRADED, DOWN, NOT_DEPLOYED = "OPERATIONAL", "DEGRADED", "DOWN", "NOT_DEPLOYED"
+# Ingestion sends a heartbeat every 60 s for each online camera; vision workers report about every 30 s.
+WORKER_RECENT_SECONDS = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +56,20 @@ class HealthReport:
     services: list[ServiceHealth]
     storage: StorageHealth
     problems: list[str]
+
+
+def _worker(
+    key: str, name: str, cameras: int, last: datetime | None, extra: dict[str, Any], note: str
+) -> ServiceHealth:
+    metrics = {"cameras_reporting": cameras, "last_report_at": last.isoformat() if last else None, **extra}
+    minutes = WORKER_RECENT_SECONDS // 60
+    if cameras > 0:
+        detail = f"Reported on {cameras} camera{'s' if cameras != 1 else ''} in the last {minutes} minutes."
+        return ServiceHealth(key, name, OPERATIONAL, None, detail + note, metrics)
+    seen = f" Last report: {last.isoformat()}." if last else " It has never reported."
+    return ServiceHealth(
+        key, name, NOT_DEPLOYED, None, f"No report in the last {minutes} minutes.{seen}{note}", metrics
+    )
 
 
 def _storage(root: Path, warning: int, critical: int) -> StorageHealth:
@@ -100,6 +118,7 @@ class CheckPlatformHealth:
         started_at: datetime,
         detection_intake_enabled: bool,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        worker_activity: Callable[[int], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self._ping = ping_database
         self._facts = database_facts
@@ -110,6 +129,7 @@ class CheckPlatformHealth:
         self._started = started_at
         self._intake = detection_intake_enabled
         self._clock = clock
+        self._workers = worker_activity
 
     async def execute(self) -> HealthReport:
         begun = time.perf_counter()
@@ -165,20 +185,34 @@ class CheckPlatformHealth:
         )
 
         not_deployed = "Not deployed in this installation; it exposes no health endpoint yet."
+        activity: dict[str, Any] = {}
+        if self._workers is not None and db.status != DOWN:
+            try:
+                activity = await self._workers(WORKER_RECENT_SECONDS)
+            except Exception:  # noqa: BLE001 - no activity data means "not shown as running"
+                activity = {}
+        intake = (
+            " The detection intake is enabled (DETECTION_INGEST_TOKEN set)."
+            if self._intake
+            else " The detection intake is switched off."
+        )
         services += [
-            ServiceHealth("video_ingestion", "Video Ingestion Service", NOT_DEPLOYED, detail=not_deployed),
-            ServiceHealth(
+            _worker(
+                "video_ingestion",
+                "Video Ingestion Service",
+                activity.get("ingestion_cameras_recent", 0),
+                activity.get("ingestion_last_report"),
+                {},
+                "",
+            ),
+            _worker(
                 "cv_workers",
                 "Computer Vision Workers",
-                NOT_DEPLOYED,
-                detail=not_deployed
-                + (
-                    " The detection intake is enabled (DETECTION_INGEST_TOKEN set)."
-                    if self._intake
-                    else " The detection intake is switched off."
-                ),
-                metrics={"detection_intake_enabled": self._intake},
-            ),  # fmt: skip
+                activity.get("vision_cameras_recent", 0),
+                activity.get("vision_last_report"),
+                {"detection_intake_enabled": self._intake},
+                intake,
+            ),
             ServiceHealth("message_broker", "Message Broker (RabbitMQ)", NOT_DEPLOYED, detail=not_deployed),
             ServiceHealth("object_storage", "Object / Video Storage (cloud)", NOT_DEPLOYED, detail=not_deployed),
         ]

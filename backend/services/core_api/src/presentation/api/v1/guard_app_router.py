@@ -69,7 +69,7 @@ from src.infrastructure.database.connection import bind_actor
 from src.infrastructure.database.repositories.admin_login_repository import (
     SqlAdminLoginRepository,
 )
-from src.infrastructure.database.repositories.audit_log_repository import SqlAuthEventLog
+from src.infrastructure.database.repositories.audit_log_repository import SqlAuthEventLog, SqlOrganizationAuditLog
 from src.infrastructure.database.repositories.location_repository import (
     SqlLocationRepository,
 )
@@ -258,7 +258,11 @@ async def verify_changes(
     change_id: UUID, body: VerifyProfileChangeRequest, request: Request, guard: GuardDep, session: SessionDep
 ) -> GuardProfileChangedResponse:
     signed_out = await VerifyProfileChange(
-        SqlGuardProfileRepository(session), request.app.state.otp_codec, SqlTransaction(session)
+        SqlGuardProfileRepository(session),
+        request.app.state.otp_codec,
+        SqlTransaction(session),
+        actor=guard,
+        audit=SqlOrganizationAuditLog(session),
     ).execute(change_id, body.otp, body.new_email_otp)
     await bind_actor(session, guard.id)  # the commit ended the RLS binding; bind again to read back
     return GuardProfileChangedResponse(profile=await _read(guard, session), signed_out=signed_out)

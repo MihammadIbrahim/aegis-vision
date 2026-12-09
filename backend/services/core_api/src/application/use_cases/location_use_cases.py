@@ -8,8 +8,8 @@ Who may do what (inside their own campus only):
 
 A location that is still in use (child locations, cameras or Guards) cannot be removed. Nothing
 is ever deleted along with it. Each use case commits only after every check has passed. Every change
-is written to the organization audit log (BUILDING_ / FLOOR_ / AREA_ CREATED, UPDATED, DELETED and
-CAMERA_LOCATION_SET / _CLEARED; decision D-024).
+is written to the organization audit log (BUILDING_ / FLOOR_ / AREA_ CREATED, UPDATED, DELETED; decision D-024).
+Camera locations are set by the Assign / Reassign / Unassign workflow of Camera Management (decision D-029).
 """
 
 from dataclasses import dataclass, field
@@ -45,6 +45,7 @@ from src.domain.services.permission_policy import (
     ensure_building_manager,
     ensure_location_staff,
 )
+from src.domain.value_objects.camera_code import CodeLocation
 from src.domain.value_objects.location_path import LocationPath
 
 _NOT_FOUND = {
@@ -147,6 +148,20 @@ class _Base:
 
 class LocationResolver(_Base):
     """Checks a building → floor → area selection for other modules (Camera Management)."""
+
+    async def describe(self, selection: LocationSelection) -> tuple[LocationTarget, CodeLocation]:
+        """The checked selection and what its location-based Camera ID is derived from (decision D-029)."""
+        target = await self.resolve(selection)
+        building = await self._building(selection.building_id)
+        floor = None if selection.floor_id is None else await self._floor(selection.floor_id)
+        area = None if selection.area_id is None else await self._area(selection.area_id)
+        return target, CodeLocation(
+            building_name=building.name,
+            outdoor=building.kind is BuildingKind.OUTDOOR_PERIMETER,
+            floor_name=None if floor is None else floor.name,
+            floor_level=None if floor is None else floor.level,
+            area_name=None if area is None else area.name,
+        )
 
 
 # --- Viewing ----------------------------------------------------------------------------------
@@ -412,7 +427,19 @@ class ManageGuardLocations(_Base):
         await self._transaction.commit()
 
 
+def _use_camera_workflow() -> Conflict:
+    return Conflict(
+        "A camera's location changes only with Assign, Reassign or Unassign on the Cameras page, which also set its "
+        "Camera ID and keep its assignment history.",
+        code="CAMERA_ASSIGNMENT_WORKFLOW_REQUIRED",
+    )
+
+
 class ManageCameraLocations(_Base):
+    """The cameras that have a location, for the Locations page. Since decision D-029 a camera's location is set
+    only by the Assign / Reassign / Unassign workflow (Camera Management), which generates its Camera ID and
+    writes its assignment history, so setting or clearing it here is refused (409)."""
+
     async def list(self, actor: User) -> list[LinkedCamera]:
         ensure_location_staff(actor)
         return await self._repo.linked_cameras()
@@ -421,20 +448,14 @@ class ManageCameraLocations(_Base):
         ensure_location_staff(actor)
         if not await self._repo.camera_exists(camera_id):
             raise NotFound("Camera not found.")
-        await self._repo.set_camera_location(camera_id, await self.resolve(selection))
-        linked = next(c for c in await self._repo.linked_cameras() if c.camera_id == camera_id)
-        details = {"name": linked.display_name, "location": linked.path.label}
-        await self._audit(actor, "CAMERA_LOCATION_SET", "CAMERA", camera_id, details)
-        await self._transaction.commit()
-        return linked
+        await self.resolve(selection)  # another campus's location IDs still answer 404, like unknown ones
+        raise _use_camera_workflow()
 
     async def unlink(self, actor: User, camera_id: UUID) -> None:
         ensure_location_staff(actor)
         if not await self._repo.camera_exists(camera_id):
             raise NotFound("Camera not found.")
-        await self._repo.set_camera_location(camera_id, None)
-        await self._audit(actor, "CAMERA_LOCATION_CLEARED", "CAMERA", camera_id, {})
-        await self._transaction.commit()
+        raise _use_camera_workflow()
 
 
 class GetOwnGuardLocation:

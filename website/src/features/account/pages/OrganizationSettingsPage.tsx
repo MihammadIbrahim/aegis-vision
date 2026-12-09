@@ -6,6 +6,7 @@ import { Button, ErrorState, Field, FormDialog, LoadingState, PageHeader, Passwo
 import { useAsync } from "../../../hooks/useAsync";
 import { formatDateTime } from "../../../lib/format";
 import { organization, type OrganizationSettings } from "../api";
+import { setDisplayPreferences } from "../../../lib/format";
 
 const MODULE_LABELS: Record<string, string> = {
   human_detection: "Human detection & tracking",
@@ -43,8 +44,7 @@ function SettingsForm({ settings, onSaved, onCancel }: { settings: OrganizationS
       disabled={!form.current_password}
       onClose={onCancel}
       onSubmit={async () => {
-        onSaved(
-          await organization.save({
+        const saved = await organization.save({
             ...form,
             official_phone: form.official_phone.trim() || null,
             address_line: form.address_line.trim() || null,
@@ -52,8 +52,9 @@ function SettingsForm({ settings, onSaved, onCancel }: { settings: OrganizationS
             country: form.country.trim() || null,
             escalation_high_seconds: Number(form.escalation_high_seconds),
             escalation_standard_seconds: Number(form.escalation_standard_seconds),
-          }),
-        );
+        });
+        setDisplayPreferences(saved.preferences); // the new formats apply at once
+        onSaved(saved);
       }}
     >
       <h3 className="dash-subhead">Contact and address</h3>

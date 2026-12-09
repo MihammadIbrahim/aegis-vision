@@ -5,6 +5,7 @@ re-enabling cameras) and the isolation of the new table and functions."""
 
 # ruff: noqa: F811  (imported fixtures are used as test parameters)
 
+import itertools
 import json
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from tests.conftest import SUPER_ADMIN_PASSWORD, platform_auth_header, run_as
+from tests.integration.camera_flow import place_camera
 from tests.integration.test_alert_operations import SERVICE, call, modules, ops_client  # noqa: F401
 from tests.integration.test_alerts import ok, site  # noqa: F401  (site is a fixture)
 from tests.integration.test_ownership_and_deletion import OTHER_PASSWORD, headers, one, ucp  # noqa: F401
@@ -45,10 +47,28 @@ def camera_in(view: dict[str, Any], camera: Any) -> dict[str, Any]:
     return found
 
 
-async def add_camera(client: AsyncClient, user: dict[str, Any], name: str, **extra: Any):  # type: ignore[no-untyped-def]
+_MACS = itertools.count(1)
+
+
+async def add_camera(  # type: ignore[no-untyped-def]
+    client: AsyncClient, site: dict[str, Any], user: dict[str, Any], name: str, **extra: Any
+):
+    """Since D-029: register the camera (UNASSIGNED, no AI module), Generate ID → Assign it in the Lobby, then select
+    AI features with the camera's details. Returns the last response (the edit's when ``ai_modules`` is given)."""
     stream = f"rtsp://10.0.0.5/{name.replace(' ', '-')}"
-    body = {"display_name": name, "connection_type": "RTSP", "stream_url": stream, **extra}
-    return await call(client, user, "POST", "/cameras", body)
+    registered = await call(client, user, "POST", "/cameras",
+                            {"display_name": name, "connection_type": "RTSP", "stream_url": stream,
+                             "mac_address": f"02:AA:00:00:00:{next(_MACS):02X}"})  # fmt: skip
+    assert registered.status_code == 201, registered.text
+    camera_id = registered.json()["id"]
+    lobby = {"building_id": site["block"], "floor_id": site["ground"], "area_id": site["lobby"]}
+    assigned = await place_camera(client, user, camera_id, lobby)
+    assert assigned["ai_modules"] == []  # a newly assigned camera runs nothing (D-028)
+    response = await call(client, user, "GET", f"/cameras/{camera_id}")
+    if "ai_modules" in extra:
+        body = {"display_name": name, "connection_type": "RTSP", "stream_url": stream, **extra}
+        response = await call(client, user, "PUT", f"/cameras/{camera_id}", body)
+    return response
 
 
 def audit_actions(owner_query, action: str) -> list[dict[str, Any]]:
@@ -65,8 +85,8 @@ async def test_new_cameras_run_nothing_until_features_are_selected_with_the_came
     ops_client: AsyncClient, site: dict[str, Any], owner_query
 ) -> None:
     client, a, sa = ops_client, site["a"], site["sa"]
-    plain = await add_camera(client, a, "Plain")
-    assert plain.status_code == 201, plain.text
+    plain = await add_camera(client, site, a, "Plain")
+    assert plain.status_code == 200, plain.text
     plain_id = plain.json()["id"]
     assert plain.json()["ai_modules"] == [] and plain.json()["ai_effective_modules"] == []
     assert await worker_modules(client, plain_id) == []
@@ -74,17 +94,21 @@ async def test_new_cameras_run_nothing_until_features_are_selected_with_the_came
     # A camera inserted without any AI row (e.g. before the API wrote one) also runs nothing.
     assert await worker_modules(client, site["camera_a"]) == []
 
-    chosen = await add_camera(client, sa, "Chosen", ai_modules={"weapon_detection": True, "person_reid": True})
-    assert chosen.status_code == 201, chosen.text
+    chosen = await add_camera(client, site, sa, "Chosen", ai_modules={"weapon_detection": True, "person_reid": True})
+    assert chosen.status_code == 200, chosen.text
     chosen_id = chosen.json()["id"]
     assert chosen.json()["ai_modules"] == ["person_reid", "weapon_detection"]
     assert await worker_modules(client, chosen_id) == ["person_reid", "weapon_detection"]
 
-    face = await add_camera(client, a, "Face", ai_modules={"face_recognition": True})
+    face = await add_camera(client, site, a, "Face", ai_modules={"face_recognition": True})
     assert face.status_code == 409 and face.json()["code"] == "MODULE_NOT_PERMITTED"
-    unknown = await add_camera(client, a, "Unknown", ai_modules={"teleport": True})
+    unknown = await add_camera(client, site, a, "Unknown", ai_modules={"teleport": True})
     assert unknown.status_code == 422
-    assert not owner_query("SELECT 1 FROM cameras WHERE display_name IN ('Face', 'Unknown')")  # nothing written
+    assert not owner_query(  # nothing switched on (D-029: the cameras are registered and assigned first)
+        "SELECT 1 FROM cameras c JOIN camera_ai_settings s ON s.camera_id = c.id "
+        "WHERE c.display_name IN ('Face', 'Unknown') AND (s.human_detection OR s.person_reid OR s.weapon_detection "
+        "OR s.fight_detection OR s.face_recognition)"
+    )
 
     # Edit: only the named modules change; without ai_modules nothing changes.
     edited = await ok(client, a, "PUT", f"/cameras/{chosen_id}", {
@@ -112,7 +136,7 @@ async def test_bulk_add_remove_and_set_are_atomic_and_campus_scoped(
     ops_client: AsyncClient, site: dict[str, Any], owner_query
 ) -> None:
     client, a, sa = ops_client, site["a"], site["sa"]
-    ids = [(await add_camera(client, a, f"Bulk {n}")).json()["id"] for n in range(3)]
+    ids = [(await add_camera(client, site, a, f"Bulk {n}")).json()["id"] for n in range(3)]
     other_campus = one(owner_query, "SELECT id FROM cameras WHERE campus_id = %(c)s", c=site["campus_b"])
     url = "/ai-configuration/cameras/bulk"
 
@@ -162,7 +186,7 @@ async def test_admins_hide_modules_from_supervisors_whose_changes_keep_them(
     ops_client: AsyncClient, site: dict[str, Any], owner_query
 ) -> None:
     client, a, sa = ops_client, site["a"], site["sa"]
-    camera = (await add_camera(client, a, "Vault", ai_modules={"weapon_detection": True, "human_detection": True}))
+    camera = await add_camera(client, site, a, "Vault", ai_modules={"weapon_detection": True, "human_detection": True})
     camera_id = camera.json()["id"]
     view = await ok(client, a, "GET", "/ai-configuration")
     assert view["supervisor_visible_modules"] == {k: True for k in NONE}
@@ -213,7 +237,7 @@ async def test_admins_hide_modules_from_supervisors_whose_changes_keep_them(
     })  # fmt: skip
     assert edited["ai_modules"] == []  # the Supervisor's view
     assert stored(owner_query, camera_id) == {**NONE, "weapon_detection": True}
-    refused = await add_camera(client, sa, "Hidden", ai_modules={"weapon_detection": True})
+    refused = await add_camera(client, site, sa, "Hidden", ai_modules={"weapon_detection": True})
     assert refused.status_code == 403 and refused.json()["code"] == "AI_MODULE_HIDDEN_FROM_SUPERVISOR"
     # Admins still manage it.
     await ok(client, a, "PUT", f"/ai-configuration/cameras/{camera_id}", {**NONE, "current_password": a["password"]})
@@ -229,8 +253,8 @@ async def test_super_admin_blocks_and_unblocks_a_module_for_one_organization(
     client, a, sa = ops_client, site["a"], site["sa"]
     sa_token = platform_auth_header(super_admin)
     code = one(owner_query, "SELECT organization_code FROM organizations WHERE id = %(o)s", o=site["org"])
-    camera_id = (await add_camera(client, a, "Hall", ai_modules={"weapon_detection": True, "human_detection": True})
-                 ).json()["id"]  # fmt: skip
+    hall = await add_camera(client, site, a, "Hall", ai_modules={"weapon_detection": True, "human_detection": True})
+    camera_id = hall.json()["id"]
     url = f"{API}/platform/organizations/{code}/ai-permissions"
 
     detail = (await client.get(f"{API}/platform/organizations/{code}", headers=sa_token)).json()
@@ -274,7 +298,7 @@ async def test_super_admin_blocks_and_unblocks_a_module_for_one_organization(
         await call(client, sa, "PUT", "/ai-configuration/cameras/bulk",
                    {"camera_ids": [camera_id], "mode": "ADD", "modules": {"weapon_detection": True},
                     "current_password": OTHER_PASSWORD}),
-        await add_camera(client, a, "Blocked", ai_modules={"weapon_detection": True}),
+        await add_camera(client, site, a, "Blocked", ai_modules={"weapon_detection": True}),
     ):  # fmt: skip
         assert response.status_code == 403 and response.json()["code"] == "AI_MODULE_BLOCKED_BY_PLATFORM"
     # The other campus of the organization is blocked as well; Organization Settings lists only what is permitted.

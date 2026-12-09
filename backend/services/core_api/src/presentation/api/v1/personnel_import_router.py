@@ -1,10 +1,12 @@
-"""Excel/CSV personnel import for the signed-in Organization Admin's own campus (decision D-016).
-Every route is Admin-only; Supervisors, Guards and Super Admin tokens are refused.
+"""Excel/CSV personnel import for the signed-in Organization Admin's own campus (decisions D-016 and D-030).
+Every route is Admin-only and needs the Personnel page unlock (header ``X-Personnel-Unlock``); Supervisors, Guards
+and Super Admin tokens are refused.
 
 GET    /personnel-imports/template.xlsx              the campus's import template
 GET    /personnel-imports/mapping-profiles           saved column mappings
 DELETE /personnel-imports/mapping-profiles/{id}      delete one
-POST   /personnel-imports                            upload (multipart: file, sheet_name?, header_row?)
+POST   /personnel-imports                            upload (multipart: file, sheet_name?, header_row?, pictures*:
+                                                     one .zip or .jpg/.jpeg/.png files named after the Member ID)
 GET    /personnel-imports                            import history (?limit= &offset=)
 GET    /personnel-imports/{id}                       batch, columns with suggested or confirmed fields
 PUT    /personnel-imports/{id}/mapping               confirm the mapping and validate every row
@@ -64,7 +66,7 @@ from src.infrastructure.database.repositories.personnel_repository import (
     SqlPersonnelRepository,
 )
 from src.infrastructure.database.unit_of_work import SqlActorBinding, SqlTransaction
-from src.presentation.dependencies import OrganizationAdminDep, SessionDep
+from src.presentation.dependencies import PersonnelAdminDep, SessionDep
 
 router = APIRouter(prefix="/personnel-imports", tags=["Personnel import"])
 _XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -85,6 +87,8 @@ def _deps(request: Request, session, actor: User, use_case):  # type: ignore[no-
             settings.personnel_import_max_uncompressed_bytes,
             settings.personnel_import_file_retention_hours,
             settings.personnel_import_chunk_rows,
+            settings.personnel_photo_max_bytes,
+            settings.personnel_import_max_pictures,
         ),
         access=SqlAreaAccessRepository(session, org, campus),
         binding=SqlActorBinding(session),
@@ -111,7 +115,7 @@ def _detail(view: ImportView) -> ImportDetailResponse:
 
 
 @router.get("/template.xlsx")
-async def template(request: Request, actor: OrganizationAdminDep, session: SessionDep) -> Response:
+async def template(request: Request, actor: PersonnelAdminDep, session: SessionDep) -> Response:
     data = await _deps(request, session, actor, ViewPersonnelImports).template(actor)
     return Response(
         content=data,
@@ -124,13 +128,13 @@ async def template(request: Request, actor: OrganizationAdminDep, session: Sessi
 
 
 @router.get("/mapping-profiles", response_model=list[MappingProfileResponse])
-async def profiles(request: Request, actor: OrganizationAdminDep, session: SessionDep) -> list[MappingProfileResponse]:
+async def profiles(request: Request, actor: PersonnelAdminDep, session: SessionDep) -> list[MappingProfileResponse]:
     found = await _deps(request, session, actor, ViewPersonnelImports).profiles(actor)
     return [MappingProfileResponse(id=i, name=n, mapping=m) for i, n, m in found]
 
 
 @router.delete("/mapping-profiles/{profile_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_profile(profile_id: UUID, request: Request, actor: OrganizationAdminDep, session: SessionDep) -> None:
+async def delete_profile(profile_id: UUID, request: Request, actor: PersonnelAdminDep, session: SessionDep) -> None:
     await _deps(request, session, actor, ViewPersonnelImports).delete_profile(actor, profile_id)
 
 
@@ -145,14 +149,23 @@ async def _chunks(upload: UploadFile) -> AsyncIterator[bytes]:
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=ImportDetailResponse)
 async def upload(
     request: Request,
-    actor: OrganizationAdminDep,
+    actor: PersonnelAdminDep,
     session: SessionDep,
     file: Annotated[UploadFile, File(description=".xlsx or .csv (UTF-8)")],
     sheet_name: Annotated[str | None, Form(max_length=64)] = None,
     header_row: Annotated[int, Form(ge=1, le=1000)] = 1,
+    pictures: Annotated[
+        list[UploadFile] | None,
+        File(description="2-file import: one .zip of pictures, or the .jpg/.jpeg/.png files; 12.jpg → Member ID 12"),
+    ] = None,
 ) -> ImportDetailResponse:
     view = await _deps(request, session, actor, UploadPersonnelImport).execute(
-        actor, file.filename, _chunks(file), sheet_name=sheet_name or None, header_row=header_row
+        actor,
+        file.filename,
+        _chunks(file),
+        sheet_name=sheet_name or None,
+        header_row=header_row,
+        pictures=[(p.filename, _chunks(p)) for p in pictures or []],
     )
     return _detail(view)
 
@@ -160,7 +173,7 @@ async def upload(
 @router.get("", response_model=list[ImportBatchResponse])
 async def history(
     request: Request,
-    actor: OrganizationAdminDep,
+    actor: PersonnelAdminDep,
     session: SessionDep,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -171,14 +184,14 @@ async def history(
 
 @router.get("/{batch_id}", response_model=ImportDetailResponse)
 async def get_import(
-    batch_id: UUID, request: Request, actor: OrganizationAdminDep, session: SessionDep
+    batch_id: UUID, request: Request, actor: PersonnelAdminDep, session: SessionDep
 ) -> ImportDetailResponse:
     return _detail(await _deps(request, session, actor, ViewPersonnelImports).get(actor, batch_id))
 
 
 @router.put("/{batch_id}/mapping", response_model=ImportDetailResponse)
 async def confirm_mapping(
-    batch_id: UUID, body: MappingRequest, request: Request, actor: OrganizationAdminDep, session: SessionDep
+    batch_id: UUID, body: MappingRequest, request: Request, actor: PersonnelAdminDep, session: SessionDep
 ) -> ImportDetailResponse:
     decisions = {c.index: c.target for c in body.columns}
     view = await _deps(request, session, actor, ValidatePersonnelImport).execute(
@@ -191,7 +204,7 @@ async def confirm_mapping(
 async def issues(
     batch_id: UUID,
     request: Request,
-    actor: OrganizationAdminDep,
+    actor: PersonnelAdminDep,
     session: SessionDep,
     severity: Literal["ERROR", "WARNING"] | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
@@ -203,7 +216,7 @@ async def issues(
 
 @router.get("/{batch_id}/annotated-workbook")
 async def annotated_workbook(
-    batch_id: UUID, request: Request, actor: OrganizationAdminDep, session: SessionDep
+    batch_id: UUID, request: Request, actor: PersonnelAdminDep, session: SessionDep
 ) -> FileResponse:
     path, name = await _deps(request, session, actor, ViewPersonnelImports).annotated_workbook(actor, batch_id)
     return FileResponse(path, media_type=_XLSX, filename=name, headers={"Cache-Control": "no-store"})
@@ -213,7 +226,7 @@ async def annotated_workbook(
 async def preview(
     batch_id: UUID,
     request: Request,
-    actor: OrganizationAdminDep,
+    actor: PersonnelAdminDep,
     session: SessionDep,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
@@ -225,6 +238,7 @@ async def preview(
             category=r.category_label,
             values={k: v for k, v in asdict(r.values).items() if k != "category_id"},
             location=r.location,
+            member_number=r.member_number,
         )
         for r in rows
     ]
@@ -234,7 +248,7 @@ async def preview(
 async def confirm(
     batch_id: UUID,
     request: Request,
-    actor: OrganizationAdminDep,
+    actor: PersonnelAdminDep,
     session: SessionDep,
     body: ConfirmImportRequest | None = None,
 ) -> ImportDetailResponse:
@@ -248,7 +262,7 @@ async def confirm(
 async def rollback(
     batch_id: UUID,
     request: Request,
-    actor: OrganizationAdminDep,
+    actor: PersonnelAdminDep,
     session: SessionDep,
     body: RollbackImportRequest | None = None,
 ) -> ImportDetailResponse:
@@ -259,5 +273,5 @@ async def rollback(
 
 
 @router.delete("/{batch_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def discard(batch_id: UUID, request: Request, actor: OrganizationAdminDep, session: SessionDep) -> None:
+async def discard(batch_id: UUID, request: Request, actor: PersonnelAdminDep, session: SessionDep) -> None:
     await _deps(request, session, actor, DiscardPersonnelImport).execute(actor, batch_id)

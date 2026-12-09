@@ -38,15 +38,19 @@ def _label(*parts: str | None) -> str | None:
 
 
 _OBSERVATION = """o.id, o.camera_id, o.camera_name, o.building_name, o.floor_name, o.area_name, o.track_id,
-       o.observed_at, o.quality, o.crop_path IS NOT NULL AS has_crop, o.model_version"""
+       o.observed_at, o.quality, o.crop_path IS NOT NULL AS has_crop, o.model_version,
+       app_camera_code_at(o.camera_id, o.observed_at) AS camera_code"""
 
 _CANDIDATE = """c.id, c.search_id, c.rank, c.observation_id, c.camera_id, c.camera_name, c.location_label, c.track_id,
        c.observed_at, c.similarity, c.band, c.crop_path, c.review, c.reviewed_by_name, c.reviewed_at,
        c.review_note, c.incident_id, (SELECT i.number FROM incidents i WHERE i.id = c.incident_id) AS incident_number,
-       c.evidence_id"""
+       c.evidence_id, app_camera_code_at(c.camera_id, c.observed_at) AS camera_code"""
 
 _SEARCH = """s.id, s.kind, s.reference_observation_id, s.reference_path, s.period_from, s.period_to, s.camera_ids,
-       s.model_version, s.candidate_count, s.searched_observations, s.limitations, s.note, s.incident_id,
+       s.model_version, s.candidate_count, s.searched_observations, s.note, s.incident_id,
+       (SELECT jsonb_agg(x || jsonb_build_object('camera_code',
+                                                 app_camera_code_at((x ->> 'camera_id')::uuid, s.created_at)))
+          FROM jsonb_array_elements(COALESCE(s.limitations, '[]'::jsonb)) x) AS limitations,
        s.created_by_name, s.created_at"""
 
 
@@ -54,6 +58,7 @@ def _observation(r: Any) -> Observation:
     return Observation(
         r.id, r.camera_id, r.camera_name, _label(r.building_name, r.floor_name, r.area_name), r.track_id,
         r.observed_at, float(r.quality) if r.quality is not None else None, bool(r.has_crop), r.model_version,
+        r.camera_code,
     )  # fmt: skip
 
 
@@ -79,6 +84,7 @@ def _candidate(r: Any) -> Candidate:
         incident_number=r.incident_number,
         evidence_id=r.evidence_id,
         crop_path=r.crop_path,
+        camera_code=r.camera_code,
     )
 
 
@@ -96,7 +102,8 @@ def _search(r: Any, candidates: list[Candidate] | None = None) -> PersonSearch:
         searched_observations=r.searched_observations,
         limitations=[
             Limitation(
-                UUID(x["camera_id"]) if x.get("camera_id") else None, x["camera_name"], x["issue"], x.get("detail")
+                UUID(x["camera_id"]) if x.get("camera_id") else None, x["camera_name"], x["issue"], x.get("detail"),
+                x.get("camera_code"),
             )
             for x in (r.limitations or [])
         ],  # fmt: skip
@@ -209,10 +216,15 @@ class SqlPersonSearchRepository:
         camera_ids: list[UUID],
         exclude: UUID | None,
         limit: int,
+        model_version: str | None = None,
     ) -> tuple[list[tuple[Observation, str | None, float]], int]:
-        """The closest observations (cosine similarity) and how many were compared."""
+        """The closest observations (cosine similarity) and how many were compared. With ``model_version`` only
+        vectors of that Re-ID model are compared (another model's vectors are not comparable; index 0037)."""
         clauses = ["o.organization_id = :org", "o.campus_id = :campus", "o.observed_at BETWEEN :since AND :until"]
         params: dict[str, Any] = {"since": since, "until": until, "vector": vector, "limit": limit}
+        if model_version is not None:
+            clauses.append("o.model_version = :model")
+            params["model"] = model_version
         if camera_ids:
             clauses.append("o.camera_id = ANY (CAST(:cameras AS uuid[]))")
             params["cameras"] = [str(c) for c in camera_ids]

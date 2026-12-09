@@ -40,6 +40,8 @@ export interface AppNotification {
   incident_id?: string | null;
   /** The camera a CAMERA_OFFLINE / CAMERA_ONLINE notification is about; null otherwise. */
   camera_id?: string | null;
+  /** That camera's location-based Camera ID when the notification was created (D-029). */
+  camera_code?: string | null;
   created_at: string;
   read_at: string | null;
 }

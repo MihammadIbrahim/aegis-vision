@@ -2,13 +2,14 @@
 // after "saved with warnings" became a toast. Request URLs and bodies stay as before.
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 import { ImportHistoryPage } from "../features/personnel-import/pages/ImportHistoryPage";
 import { PersonnelDetailPage } from "../features/personnel/pages/PersonnelDetailPage";
 import { PersonnelFormPage } from "../features/personnel/pages/PersonnelFormPage";
 import { RestrictedAccessPage } from "../features/restricted-access/pages/RestrictedAccessPage";
 import { AREA, BASIC, batch, CATEGORIES, DETAIL, FIELDS, GRANT } from "./characterization/fixtures";
+import { setUnlock } from "../lib/personnelUnlock";
 import { mockApi, renderAs, sent } from "./helpers";
 
 const DETAIL_LOAD = [
@@ -73,6 +74,7 @@ describe("personnel form", () => {
 });
 
 describe("restricted access dialogs", () => {
+  beforeEach(() => setUnlock("grant", Date.now() + 600000)); // Admins open records behind the unlock (D-030)
   const LOAD = [
     { method: "GET", url: /areas\?include_unrestricted=false$/, body: [AREA] },
     { method: "GET", url: /areas\?include_unrestricted=true$/, body: [AREA] },

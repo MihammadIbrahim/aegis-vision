@@ -1,52 +1,35 @@
-import { Plus, Search, Upload } from "lucide-react";
+import { Plus, Search, Upload, UserMinus } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
-import { useAuth } from "../../../auth/AuthContext";
-import { canManagePersonnel } from "../../../auth/permissions";
-import { Button, DataTable, ErrorState, PageHeader, Pagination, StatusBadge, type Column } from "../../../components/ui";
+import { Button, DataTable, ErrorState, PageHeader, Pagination, StatusBadge, useToast, type Column } from "../../../components/ui";
 import { useAsync } from "../../../hooks/useAsync";
+import { useConfirm } from "../../../hooks/useConfirm";
 import { personnel, type DirectoryQuery } from "../api";
+import { MemberSummaryBar } from "../components/MemberSummaryBar";
+import { PersonnelGate } from "../components/PersonnelGate";
 import type { DirectoryRow } from "../types";
+import { useUnlock } from "../unlock";
 
 const PAGE = 25;
+const MEMBER_ID = /^\d{1,9}$/;
 
+/** Personnel / Members of the campus (decisions D-016 and D-030), for Organization Admins only. The counter (total
+ * members, last used and next Member ID) is shown at once; everything else needs the page unlock (password). */
 export function DirectoryPage() {
-  const { session } = useAuth();
-  const admin = canManagePersonnel(session?.role);
-  const [draft, setDraft] = useState<DirectoryQuery>({ q: "", category_id: "", status: "ACTIVE" });
-  const [query, setQuery] = useState<DirectoryQuery>({ status: "ACTIVE", limit: PAGE, offset: 0 });
-  const categories = useAsync(() => personnel.categories(), []);
-  const directory = useAsync(() => personnel.directory(query), [query]);
-
-  function search(event: FormEvent) {
-    event.preventDefault();
-    setQuery({ ...draft, limit: PAGE, offset: 0 });
-  }
-
-  const columns: Column<DirectoryRow>[] = [
-    { key: "id", header: "Personnel ID", render: (p) => <span className="mono">{p.personnel_id}</span> },
-    { key: "name", header: "Name", render: (p) => <Link to={`/personnel/${p.id}`}>{p.full_name}</Link> },
-    { key: "external", header: "Institutional ID", render: (p) => p.external_id ?? "—" },
-    { key: "category", header: "Category", render: (p) => p.category.label },
-    { key: "department", header: "Department", render: (p) => p.department ?? "—" },
-    { key: "designation", header: "Designation", render: (p) => p.designation ?? "—" },
-    // Contact details are returned to Admins only; the column is not shown to Supervisors at all.
-    ...(admin ? [{ key: "email", header: "Email", render: (p: DirectoryRow) => p.email ?? "—" }] : []),
-    { key: "status", header: "Status", render: (p) => <StatusBadge status={p.status} /> },
-  ];
-
+  const summary = useAsync(() => personnel.summary(), []);
+  const unlock = useUnlock();
   return (
     <section>
       <PageHeader
         title="Personnel Directory"
-        description={admin ? undefined : "Read-only: basic details of this campus's personnel. Contact details are not shown."}
+        description="The members of this campus. Each active member has a sequential Member ID; their picture has the same Picture ID."
         actions={
-          admin && (
+          unlock && (
             <>
               <Link className="button" to="/personnel/new">
                 <Plus className="icon" aria-hidden="true" />
-                Add person
+                Add member
               </Link>
               <Link className="button secondary" to="/personnel/imports/new">
                 <Upload className="icon" aria-hidden="true" />
@@ -56,10 +39,88 @@ export function DirectoryPage() {
           )
         }
       />
-      <form className="filters" onSubmit={search} role="search">
+      <MemberSummaryBar summary={summary.data ?? null} />
+      <PersonnelGate>
+        <Directory onChanged={summary.reload} />
+      </PersonnelGate>
+    </section>
+  );
+}
+
+function Directory({ onChanged }: { onChanged: () => void }) {
+  const navigate = useNavigate();
+  const toast = useToast();
+  const { confirm, dialog } = useConfirm();
+  const [draft, setDraft] = useState<DirectoryQuery>({ q: "", category_id: "", status: "ACTIVE" });
+  const [query, setQuery] = useState<DirectoryQuery>({ status: "ACTIVE", limit: PAGE, offset: 0 });
+  const categories = useAsync(() => personnel.categories(), []);
+  const directory = useAsync(() => personnel.directory(query), [query]);
+
+  async function search(event: FormEvent) {
+    event.preventDefault();
+    const text = (draft.q ?? "").trim();
+    if (MEMBER_ID.test(text)) {
+      // A Member ID ("11" or "011") opens that member's details directly.
+      try {
+        const found = await personnel.directory({ q: text, status: "ACTIVE", limit: 1, offset: 0 });
+        const member = found.items[0];
+        if (member && member.member_number === Number(text)) {
+          navigate(`/personnel/${member.id}`);
+          return;
+        }
+      } catch {
+        // Fall back to the list below.
+      }
+    }
+    setQuery({ ...draft, limit: PAGE, offset: 0 });
+  }
+
+  async function remove(row: DirectoryRow) {
+    const answer = await confirm({
+      title: `Remove ${row.full_name} from the members?`,
+      message: `Member ID ${row.member_id ?? "—"} is released and every later member moves down by one, with the same Picture ID. The photo is deleted, restricted-area access is revoked and cameras treat this person as UNKNOWN from now on. The record stays in the history.`,
+      confirmLabel: "Remove member",
+      tone: "danger",
+    });
+    if (!answer.confirmed) return;
+    try {
+      const counter = await personnel.remove(row.id);
+      toast("success", `${row.full_name} was removed. ${counter.total_members} member(s) remain.`);
+      onChanged();
+      directory.reload();
+    } catch (e) {
+      toast("error", e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  const columns: Column<DirectoryRow>[] = [
+    { key: "member", header: "Member ID", render: (p) => <span className="mono">{p.member_id ?? "—"}</span> },
+    { key: "id", header: "Personnel ID", render: (p) => <span className="mono">{p.personnel_id}</span> },
+    { key: "name", header: "Name", render: (p) => <Link to={`/personnel/${p.id}`}>{p.full_name}</Link> },
+    { key: "external", header: "Institutional ID", render: (p) => p.external_id ?? "—" },
+    { key: "category", header: "Category", render: (p) => p.category.label },
+    { key: "department", header: "Department", render: (p) => p.department ?? "—" },
+    { key: "designation", header: "Designation", render: (p) => p.designation ?? "—" },
+    { key: "email", header: "Email", render: (p) => p.email ?? "—" },
+    { key: "status", header: "Status", render: (p) => <StatusBadge status={p.status} /> },
+    {
+      key: "actions",
+      header: "Actions",
+      render: (p) =>
+        p.status === "ACTIVE" ? (
+          <Button variant="ghost" size="sm" icon={UserMinus} aria-label={`Remove ${p.full_name}`} onClick={() => void remove(p)}>
+            Remove
+          </Button>
+        ) : null,
+    },
+  ];
+
+  return (
+    <>
+      <form className="filters" onSubmit={(e) => void search(e)} role="search">
         <input
           aria-label="Search"
-          placeholder={admin ? "Name, Personnel ID, Institutional ID or email" : "Name, Personnel ID or Institutional ID"}
+          placeholder="Member ID (11 or 011), name, Personnel ID, Institutional ID or email"
           value={draft.q ?? ""}
           onChange={(e) => setDraft({ ...draft, q: e.target.value })}
         />
@@ -104,6 +165,7 @@ export function DirectoryPage() {
           )}
         </>
       )}
-    </section>
+      {dialog}
+    </>
   );
 }

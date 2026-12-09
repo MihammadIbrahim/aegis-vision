@@ -88,6 +88,7 @@ class RecordingSegmentResponse(_Frozen):
     id: UUID
     camera_id: UUID
     camera_name: str
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID at that time (D-029)")
     started_at: datetime
     ended_at: datetime
     duration_seconds: float
@@ -102,6 +103,7 @@ class RecordingSegmentResponse(_Frozen):
             id=s.id,
             camera_id=s.camera_id,
             camera_name=s.camera_name,
+            camera_code=s.camera_code,
             started_at=s.started_at,
             ended_at=s.ended_at,
             duration_seconds=round(s.duration_seconds, 3),

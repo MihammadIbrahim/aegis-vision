@@ -35,6 +35,24 @@ class AlertStatus(StrEnum):
         return self in (AlertStatus.RESOLVED, AlertStatus.DISMISSED)
 
 
+class AlertVerdict(StrEnum):
+    """Why staff closed an alert (decision D-032): kept for offline model review, never used for online training."""
+
+    CONFIRMED_THREAT = "CONFIRMED_THREAT"  # resolve: the detection was real
+    FALSE_ALARM = "FALSE_ALARM"  # dismiss: the detector was wrong (a hard negative)
+    DUPLICATE = "DUPLICATE"  # dismiss: another alert already covers it
+    TEST = "TEST"  # dismiss: a drill or test
+
+    @property
+    def keeps_ml_feedback(self) -> bool:
+        """Only a true positive or a false alarm teaches a detector something."""
+        return self in (AlertVerdict.CONFIRMED_THREAT, AlertVerdict.FALSE_ALARM)
+
+
+RESOLVE_VERDICTS = frozenset({AlertVerdict.CONFIRMED_THREAT})
+DISMISS_VERDICTS = frozenset({AlertVerdict.FALSE_ALARM, AlertVerdict.DUPLICATE, AlertVerdict.TEST})
+
+
 class GuardAction(StrEnum):
     ACKNOWLEDGE = "ACKNOWLEDGE"
     RESPONDING = "RESPONDING"
@@ -103,6 +121,17 @@ class Alert:
     acknowledged_count: int = 0
     responding_count: int = 0
     has_snapshot: bool = False
+    camera_code: str | None = None  # the location-based Camera ID when raised (D-029); None if unassigned
+    # Decision D-032 (migration 0038): detector metadata, the staff verdict and the snapshot staging state.
+    model_version: str | None = None
+    detection_bbox: dict[str, object] | None = None
+    detection_raw_label: str | None = None
+    verdict: AlertVerdict | None = None
+    snapshot_expired: bool = False
+    snapshot_expires_at: datetime | None = None
+    ml_feedback_retained_until: datetime | None = None
+    vault_snapshot_id: UUID | None = None  # the vault item saved from this alert, if any
+    vault_clip_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)

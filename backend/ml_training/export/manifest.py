@@ -12,8 +12,21 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Task = Literal["weapon_detection", "violence_classification", "person_reid", "human_detection"]
-OutputFormat = Literal["ultralytics-detect-v1", "ultralytics-rtdetr-v1", "softmax-probabilities", "l2-normalized-embedding"]
+Task = Literal[
+    "weapon_detection",
+    "violence_classification",
+    "person_reid",
+    "human_detection",
+    "face_embedding",
+    "face_detection",
+]
+OutputFormat = Literal[
+    "ultralytics-detect-v1",
+    "ultralytics-rtdetr-v1",
+    "softmax-probabilities",
+    "l2-normalized-embedding",
+    "yunet-v2",  # OpenCV Zoo YuNet face detector (2023mar): cls/obj/bbox/kps heads per stride 8/16/32
+]
 
 
 class InputSpec(BaseModel):
@@ -32,6 +45,9 @@ class InputSpec(BaseModel):
     target_fps: float | None = None
     resize_short: int | None = None
     crop: int | None = None
+    # Clip models: "letterbox" = whole frame fitted into crop × crop, padded with the mean colour; "short_side_center_crop"
+    # (the default, for manifests written before this field existed) = short side to resize_short, centre crop.
+    resize_mode: Literal["short_side_center_crop", "letterbox"] = "short_side_center_crop"
 
 
 class OutputSpec(BaseModel):
@@ -78,6 +94,8 @@ class ModelManifest(BaseModel):
     export: ExportInfo
     license: str
     notes: str = ""
+    # Embedding models: "hflip_mean" = the graph itself averages the image and its mirror (calibration used the same).
+    embedding_tta: Literal["none", "hflip_mean"] = "none"
 
     def save(self, path: Path) -> None:
         path.write_text(self.model_dump_json(indent=2) + "\n", encoding="utf-8")

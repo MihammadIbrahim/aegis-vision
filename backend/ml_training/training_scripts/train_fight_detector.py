@@ -14,6 +14,7 @@ operating threshold is chosen on val and the **test** split is scored at clip an
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import sys
@@ -53,7 +54,17 @@ def gather_items(config: dict[str, Any]) -> list[VideoItem]:
     items: list[VideoItem] = []
     ratios = tuple(config.get("split_ratios", (0.7, 0.15, 0.15)))
     for source in config["data"]:
-        items += list_videos(Path(source["root"]), source["layout"], ratios=ratios, seed=int(config.get("seed", 42)), ucf_extended=bool(source.get("ucf_extended", False)))  # type: ignore[arg-type]
+        annotations = source.get("annotations")
+        if source["layout"] == "ucfcrime" and not annotations:
+            logger.warning("UCF-Crime without temporal annotations: its violence videos are left out (weak whole-video labels)")
+        items += list_videos(
+            Path(source["root"]),
+            source["layout"],
+            ratios=ratios,
+            seed=int(config.get("seed", 42)),
+            ucf_extended=bool(source.get("ucf_extended", False)),
+            ucf_annotations=Path(annotations) if annotations else None,
+        )
     return items
 
 
@@ -78,6 +89,9 @@ def train(config: dict[str, Any], *, config_path: Path | None = None, resume: Pa
     logger.info("compute: %s", compute.describe())
 
     spec = ClipSpec(**{k: v for k, v in config.get("clip", {}).items() if k in ClipSpec.__dataclass_fields__})
+    # The resolved clip settings (defaults included) are stored with every checkpoint, so evaluation and export
+    # always reproduce the pre-processing the model was trained with.
+    config["clip"] = {**config.get("clip", {}), **dataclasses.asdict(spec)}
     items = gather_items(config)
     counts = split_counts(items)
     logger.info("videos per split: %s", counts)

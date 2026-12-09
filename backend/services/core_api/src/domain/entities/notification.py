@@ -20,3 +20,16 @@ class Notification:
     camera_id: UUID | None = None
     # The case an INCIDENT_* notification is about (migration 0025); None otherwise.
     incident_id: UUID | None = None
+    # The camera's location-based Camera ID when the notification was created (D-029); None otherwise.
+    camera_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationFilter:
+    """Optional list filters: one kind, and a period (``since`` inclusive, ``until`` exclusive)."""
+
+    unread_only: bool = False
+    kind: str | None = None
+    since: datetime | None = None
+    until: datetime | None = None
+    limit: int = 50

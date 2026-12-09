@@ -11,6 +11,8 @@ export interface Citation {
   label: string;
   /** Web app path of the record, e.g. /incidents/<id>. */
   route: string;
+  /** CAMERA references: the location-based Camera ID (D-029), when the camera has one. */
+  camera_code?: string | null;
 }
 
 export interface ToolCallSummary {
@@ -45,7 +47,12 @@ export interface AssistantMessage {
   provider: Provider | null;
   model_name: string | null;
   created_at: string;
+  /** Decision D-032: the owner's thumbs on an answer (kept for the offline, admin-run export only). */
+  user_feedback?: MessageFeedback | null;
+  feedback_at?: string | null;
 }
+
+export type MessageFeedback = "UP" | "DOWN";
 
 export interface AssistantSession {
   id: string;

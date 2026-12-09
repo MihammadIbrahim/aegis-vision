@@ -85,20 +85,27 @@ def evaluate_weights(
     device: Any = "cpu",
     imgsz: int | None = None,
     providers: list[str] | None = None,
+    class_thresholds: dict[str, float] | None = None,
 ) -> dict[str, Any]:
+    """Scores one split. ``score_threshold=None`` (val only) picks a threshold per class by F1 — only for classes that
+    have ground truth in the split — plus their mean as the single fallback; ``class_thresholds`` applies calibrated
+    per-class operating points (the runtime's behaviour) when scoring test."""
     truths, image_ids, paths, names = _ground_truth(data_yaml, split)
     if weights.suffix == ".json":
         predictions, latencies = predict_onnx(weights, paths, nms_iou=nms_iou, providers=providers)
     else:
         predictions, latencies = predict_pt(weights, paths, nms_iou=nms_iou, device=device, imgsz=imgsz)
     chosen = score_threshold
-    per_class_best = {}
+    per_class_best: dict[str, tuple[float, float]] = {}
     if chosen is None:
         for name in names:
-            per_class_best[name] = best_threshold_by_f1(predictions, truths, label=name)
-        present = [v for k, v in per_class_best.items() if any(t.label == k for t in truths)]
-        chosen = float(np.mean([t for t, _ in present])) if present else 0.25
-    report = evaluate_detections(predictions, truths, class_names=names, image_ids=image_ids, score_threshold=chosen)
+            if any(t.label == name for t in truths):  # a class absent from the split has no meaningful best threshold
+                per_class_best[name] = best_threshold_by_f1(predictions, truths, label=name)
+        chosen = float(np.mean([t for t, _ in per_class_best.values()])) if per_class_best else 0.25
+        class_thresholds = {name: t for name, (t, _) in per_class_best.items()}
+    report = evaluate_detections(
+        predictions, truths, class_names=names, image_ids=image_ids, score_threshold=chosen, class_thresholds=class_thresholds
+    )
     out = report.as_dict()
     out.update(
         {
@@ -107,6 +114,7 @@ def evaluate_weights(
             "weights": str(weights),
             "chosen_threshold": round(chosen, 4),
             "per_class_best_threshold": {k: {"threshold": t, "f1": round(f, 4)} for k, (t, f) in per_class_best.items()},
+            "class_thresholds": dict(class_thresholds or {}),
             "latency_ms_mean": round(float(np.mean(latencies)), 2) if latencies else None,
             "latency_ms_p95": round(float(np.percentile(latencies, 95)), 2) if latencies else None,
         }
@@ -120,6 +128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--split", default="test", choices=["train", "val", "test"])
     parser.add_argument("--threshold", default="auto", help="score threshold, or auto (val only)")
+    parser.add_argument("--class-thresholds", type=json.loads, default=None, help='per-class thresholds from val, e.g. \'{"handgun": 0.4, "knife": 0.35}\'')
     parser.add_argument("--nms-iou", type=float, default=0.6)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--imgsz", type=int)
@@ -129,7 +138,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if threshold is None and args.split == "test":
         print("refusing: choose the threshold on val (--split val --threshold auto), then pass it for test", file=sys.stderr)
         return 2
-    report = evaluate_weights(args.weights, args.data, split=args.split, score_threshold=threshold, nms_iou=args.nms_iou, device=args.device, imgsz=args.imgsz)
+    report = evaluate_weights(
+        args.weights, args.data, split=args.split, score_threshold=threshold, nms_iou=args.nms_iou, device=args.device, imgsz=args.imgsz, class_thresholds=args.class_thresholds
+    )
     text = json.dumps(report, indent=2)
     print(text)
     if args.out:

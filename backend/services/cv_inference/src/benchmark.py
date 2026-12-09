@@ -26,6 +26,7 @@ import onnxruntime as ort
 
 from src.config import PipelineSettings
 from src.detectors.human_detector import YoloxHumanDetector
+from src.main import build_human_detector
 from src.model_loader import InferenceStats
 from src.schemas import Frame
 
@@ -44,12 +45,7 @@ def run(image_path: Path, *, runs: int, warmup: int, settings: PipelineSettings)
     image = cv2.imread(str(image_path))
     if image is None:
         raise SystemExit(f"Cannot read image: {image_path.name}")
-    detector = YoloxHumanDetector(
-        settings.human_model_spec,
-        score_threshold=settings.human_score_threshold,
-        nms_iou=settings.human_nms_iou,
-        device=settings.device,
-    )
+    detector = build_human_detector(settings)  # YOLO11 (CV_HUMAN_MANIFEST) or YOLOX-Tiny
     frame = Frame(uuid4(), "benchmark", 0, datetime.now(UTC), image)
     for _ in range(warmup):
         detector.detect(frame)
@@ -65,7 +61,11 @@ def run(image_path: Path, *, runs: int, warmup: int, settings: PipelineSettings)
     detector.close()
     return {
         "model": f"{detector.info.name} {detector.info.version}",
-        "input_size": [detector.spec.input_height, detector.spec.input_width],
+        "input_size": (
+            [detector.spec.input_height, detector.spec.input_width]
+            if isinstance(detector, YoloxHumanDetector)
+            else [detector.manifest.input.height, detector.manifest.input.width]
+        ),
         "image_size": [int(image.shape[1]), int(image.shape[0])],
         "cpu": _cpu_name(),
         "logical_cpus": os.cpu_count(),

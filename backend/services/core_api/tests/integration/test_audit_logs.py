@@ -21,6 +21,7 @@ from sqlalchemy.exc import DBAPIError
 
 from tests.conftest import platform_auth_header, run_as
 from tests.fakes import FakeEmailSender
+from tests.integration.camera_flow import place_camera
 from tests.integration.test_organization_admin_login import sign_in, start
 from tests.integration.test_ownership_and_deletion import (
     headers,
@@ -211,14 +212,18 @@ async def test_camera_and_location_changes_are_recorded(
     assert area.status_code == 201, area.text
     camera = await client.post(
         f"{API}/cameras",
-        json={"display_name": "Lobby cam", "connection_type": "RTSP", "stream_url": "rtsp://10.0.0.9/secret-path"},
+        json={
+            "display_name": "Lobby cam",
+            "mac_address": "a4-14-37-2b-9c-01",
+            "connection_type": "RTSP",
+            "stream_url": "rtsp://10.0.0.9/secret-path",
+        },
         headers=headers(sa),
     )
     assert camera.status_code == 201, camera.text
     camera_id = camera.json()["id"]
     selection = {"building_id": building_id, "floor_id": floor.json()["id"], "area_id": area.json()["id"]}
-    linked = await client.put(f"{API}/locations/camera-links/{camera_id}", json=selection, headers=headers(sa))
-    assert linked.status_code == 200, linked.text
+    await place_camera(client, sa, camera_id, selection)  # Generate ID → Assign (decision D-029)
     edited = await client.put(
         f"{API}/cameras/{camera_id}",
         json={"display_name": "Lobby camera", "connection_type": "RTSP", "stream_url": "rtsp://10.0.0.9/other"},
@@ -241,7 +246,7 @@ async def test_camera_and_location_changes_are_recorded(
         "FLOOR_CREATED",
         "AREA_CREATED",
         "CAMERA_CREATED",
-        "CAMERA_LOCATION_SET",
+        "CAMERA_ASSIGNED",
         "CAMERA_UPDATED",
         "CAMERA_DELETED",
         "AREA_DELETED",

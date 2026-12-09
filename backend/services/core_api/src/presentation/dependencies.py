@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,7 +10,7 @@ from src.config.settings import Settings
 from src.domain.entities.platform_admin import PlatformAdmin
 from src.domain.entities.user import User
 from src.domain.exceptions.domain_errors import AuthenticationFailed, PermissionDenied
-from src.domain.services.permission_policy import ensure_admin, ensure_first_admin
+from src.domain.services.permission_policy import ensure_admin, ensure_first_admin, ensure_personnel_manager
 from src.domain.value_objects.enums import UserRole
 from src.infrastructure.database.connection import (
     actor_password_changed_at,
@@ -29,6 +29,7 @@ from src.infrastructure.security.jwt import (
     TENANT_AUDIENCE,
     decode_access_token,
     decode_access_token_issued_at,
+    decode_personnel_unlock_token,
     decode_platform_token,
     issued_time_is_exact,
 )
@@ -164,6 +165,45 @@ async def get_current_organization_admin(actor: ActorDep, session: SessionDep) -
 
 
 OrganizationAdminDep = Annotated[User, Depends(get_current_organization_admin)]
+
+
+def personnel_locked() -> PermissionDenied:
+    return PermissionDenied(
+        "Enter your password to unlock the Personnel page.", code="PERSONNEL_LOCKED"
+    )
+
+
+async def get_personnel_admin(
+    request: Request,
+    actor: ActorDep,
+    session: SessionDep,
+    x_personnel_unlock: Annotated[str | None, Header()] = None,
+) -> User:
+    """Personnel / Members management (decision D-030): an active Organization Admin of the campus (Supervisors,
+    Guards and Super Admin tokens 403 ``PERSONNEL_ADMIN_ONLY`` / ``SUPER_ADMIN_NOT_ALLOWED``) who unlocked the page
+    with the password: header ``X-Personnel-Unlock`` from ``POST /personnel/unlock``, for this account, not expired
+    and issued after the last password change (403 ``PERSONNEL_LOCKED`` otherwise)."""
+    ensure_personnel_manager(actor)
+    if await SqlOrganizationAdminRepository(session).organization_status(actor.organization_id) != "ACTIVE":
+        raise PermissionDenied("This organization is not active.", code="ORGANIZATION_INACTIVE")
+    if not x_personnel_unlock:
+        raise personnel_locked()
+    settings: Settings = request.app.state.settings
+    try:
+        user_id, issued_at, _ = decode_personnel_unlock_token(
+            x_personnel_unlock, secret=settings.jwt_secret_key.get_secret_value(), algorithm=settings.jwt_algorithm
+        )
+    except AuthenticationFailed as error:
+        raise personnel_locked() from error
+    if user_id != actor.id:
+        raise personnel_locked()
+    changed_at = await actor_password_changed_at(session)
+    if changed_at is not None and issued_at < changed_at:
+        raise personnel_locked()
+    return actor
+
+
+PersonnelAdminDep = Annotated[User, Depends(get_personnel_admin)]
 
 
 async def get_current_main_admin(admin: OrganizationAdminDep) -> User:

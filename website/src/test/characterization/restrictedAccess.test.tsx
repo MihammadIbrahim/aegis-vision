@@ -1,8 +1,9 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 import { RestrictedAccessPage } from "../../features/restricted-access/pages/RestrictedAccessPage";
+import { setUnlock } from "../../lib/personnelUnlock";
 import { mockApi, renderAs, sent } from "../helpers";
 import { AREA, BASIC, GRANT } from "./fixtures";
 
@@ -14,6 +15,9 @@ const COMMON = [
 ];
 
 describe("characterization: restricted-area access", () => {
+  // Admins open a person's record behind the Personnel page unlock (decision D-030).
+  beforeEach(() => setUnlock("grant", Date.now() + 600000));
+
   it("lets Admins grant access with default terms", async () => {
     const calls = mockApi([...COMMON, { method: "POST", url: /\/restricted-access\/grants$/, body: [GRANT], status: 201 }]);
     renderAs("ADMIN", <RestrictedAccessPage />, "/restricted-access?personnel=p1", "/restricted-access");

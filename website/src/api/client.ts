@@ -50,6 +50,8 @@ export interface RequestOptions {
   form?: FormData;
   /** Arrays become repeated parameters (e.g. ?status=OPEN&status=RESOLVED). */
   query?: Record<string, string | number | boolean | null | undefined | readonly string[]>;
+  /** Extra request headers (e.g. the Personnel page unlock, decision D-030). */
+  headers?: Record<string, string>;
 }
 
 export function buildUrl(path: string, query?: RequestOptions["query"]): string {
@@ -87,7 +89,7 @@ export async function parseError(response: Response): Promise<ApiError> {
 }
 
 async function send(path: string, options: RequestOptions = {}): Promise<Response> {
-  const headers = new Headers();
+  const headers = new Headers(options.headers);
   const token = getToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
   let body: BodyInit | undefined;
@@ -122,8 +124,8 @@ export async function apiBlob(path: string, options: RequestOptions = {}): Promi
 }
 
 /** Downloads a file from the API (with the session's token) and saves it. */
-export async function download(path: string, filename: string): Promise<void> {
-  const blob = await apiBlob(path);
+export async function download(path: string, filename: string, options: RequestOptions = {}): Promise<void> {
+  const blob = await apiBlob(path, options);
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

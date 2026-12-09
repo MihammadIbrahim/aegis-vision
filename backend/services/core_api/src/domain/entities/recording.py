@@ -54,6 +54,7 @@ class RecordingSegment:
     relative_path: str
     size_bytes: int
     created_at: datetime
+    camera_code: str | None = None  # the location-based Camera ID at that time (D-029); None while unassigned
 
     @property
     def duration_seconds(self) -> float:

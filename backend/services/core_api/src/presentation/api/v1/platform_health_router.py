@@ -1,7 +1,8 @@
 """Platform system health for the Super Admin (decision D-019).
 
-GET /platform/health   Core API, database, media storage (measured) and the planned services
-                       (reported NOT_DEPLOYED). Each call measures again (the page's Refresh).
+GET /platform/health   Core API, database, media storage (measured); video ingestion and vision workers from their
+                       recent camera reports (OPERATIONAL, else NOT_DEPLOYED); RabbitMQ and object storage
+                       NOT_DEPLOYED. Each call measures again (the page's Refresh).
 """
 
 from fastapi import APIRouter, Request
@@ -44,6 +45,7 @@ async def check_health(request: Request, session) -> HealthReport:  # type: igno
         storage_critical_percent=settings.storage_critical_percent,
         started_at=request.app.state.started_at,
         detection_intake_enabled=settings.detection_ingest_token is not None,
+        worker_activity=repository.worker_activity,
     ).execute()
 
 

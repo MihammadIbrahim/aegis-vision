@@ -60,9 +60,14 @@ Section 22 lists them as open.
 | POST | `/auth/password-reset/{reset_id}/verify` |
 | GET | `/cameras` |
 | POST | `/cameras` |
+| POST | `/cameras/generate-id` |
 | DELETE | `/cameras/{camera_id}` |
 | GET | `/cameras/{camera_id}` |
 | PUT | `/cameras/{camera_id}` |
+| POST | `/cameras/{camera_id}/assign` |
+| GET | `/cameras/{camera_id}/history` |
+| POST | `/cameras/{camera_id}/reassign` |
+| POST | `/cameras/{camera_id}/unassign` |
 | GET | `/campus-requests` |
 | POST | `/campus-requests/{request_id}/approve` |
 | POST | `/campus-requests/{request_id}/reject` |
@@ -131,6 +136,9 @@ Section 22 lists them as open.
 | GET | `/organization/admin-directory` |
 | GET | `/personnel` |
 | POST | `/personnel` |
+| POST | `/personnel/unlock` |
+| GET | `/personnel/summary` |
+| DELETE | `/personnel/{personnel_id}` |
 | GET | `/personnel/categories` |
 | POST | `/personnel/categories` |
 | PUT | `/personnel/categories/{category_id}` |
@@ -193,6 +201,8 @@ Section 22 lists them as open.
 | POST | `/staff/{user_id}/reactivate` |
 | PUT | `/staff/guards/{user_id}` |
 | PUT | `/staff/guards/{user_id}/password` |
+| PUT | `/staff/supervisors/{user_id}` |
+| PUT | `/staff/supervisors/{user_id}/password` |
 | GET | `/supervisor/dashboard` |
 | GET | `/supervisor/profile` |
 | POST | `/supervisor/profile/changes` |
@@ -249,9 +259,9 @@ records `404`; **Super Admin tokens `403 SUPER_ADMIN_NOT_ALLOWED`** on every org
 | `GET /organization/preferences` | — | `{time_zone, date_format, time_format}` for every signed-in user |
 | `GET /ai-configuration` | — | `{modules, platform, campus, campus_permitted, campus_customized, campus_updated_at, campus_updated_by_name, alert_rules, cameras: [{camera_id, camera_name, location, configured, effective, customized, stream_state, running, running_now, frames_per_second, last_error, reported_at, updated_by_name, updated_at}]}` |
 | `PUT /ai-configuration/campus` · `PUT /ai-configuration/cameras/{id}` | five module switches + `current_password` | campus: **Admins only**; camera: Admins and Supervisors; never beyond the level above (D-028 additions below) |
-| `GET /live/cameras/{id}/overlay` | — | `{camera_id, captured_at, stale, frame_width, frame_height, modules, detections: [{label, confidence, box: [x1,y1,x2,y2] fractions, track_id, module}]}` |
+| `GET /live/cameras/{id}/overlay` | — | `{camera_id, captured_at, stale, frame_width, frame_height, modules, detections: [{label, confidence, box: [x1,y1,x2,y2] fractions, track_id, module, identity?, member_number?, member_id?}], recognition, known_count, unknown_count}` — identity fields since D-030 (below) |
 | `GET /person-search/model` · `GET /person-search/observations` (`…/{id}/crop`) | `?camera_id=&limit=` | whether photo search is available (and why not) · recent observed people |
-| `POST /person-search/photo` (multipart `file`, `since`, `until`, `camera_ids`, `note`) · `POST /person-search/observation` | `{observation_id, since?, until?, camera_ids?, note?}` | `201 <Search>` = `{id, kind, created_at, created_by_name, period_from, period_to, camera_ids, note, has_reference, searched_observations, complete, limitations, candidates: [{id, camera_id, camera_name, location, observed_at, similarity, band, review, reviewed_by_name, has_crop, incident_id, incident_reference, evidence_id}]}`; photo search `503 REID_MODEL_UNAVAILABLE` without the model |
+| `POST /person-search/photo` (multipart `file`, `since`, `until`, `camera_ids`, `note`) · `POST /person-search/observation` | `{observation_id, since?, until?, camera_ids?, note?}` | `201 <Search>` = `{id, kind, created_at, created_by_name, period_from, period_to, camera_ids, note, has_reference, searched_observations, complete, limitations, candidates: [{id, camera_id, camera_name, location, observed_at, similarity, band, review, reviewed_by_name, has_crop, incident_id, incident_reference, evidence_id}]}`; photo search `503 REID_MODEL_UNAVAILABLE` without the model. Since D-031 a search compares only observations embedded by the **same Re-ID model version** as the query (`reid_observations.model_version`, index from migration 0037), and the LIKELY / UNCERTAIN bands come from the model's manifest (`REID_LIKELY_THRESHOLD` / `REID_UNCERTAIN_THRESHOLD` override them); `GET /person-search/model` reports the bands in use |
 | `GET /person-search` · `GET /person-search/{id}` (`…/reference`) | — | earlier searches · one search |
 | `POST /person-search/results/{id}/review` · `…/incident` · `…/evidence` | `{review: PENDING\|VERIFIED_MATCH\|NOT_A_MATCH, note?}` · `{incident_id}` · `{title, notes?, tags?}` | only a LIKELY_MATCH can be verified; only a verified result is linked; `201 {evidence_id}` |
 | `GET /person-search/results/{id}/crop` · `…/clip` | — | the result's picture · a short clip around it (viewing only, audited) |
@@ -392,9 +402,148 @@ nothing. Module keys: `human_detection`, `person_reid`, `weapon_detection`, `fig
 | `PUT /ai-configuration/campus` | five switches + optional `supervisor_visible_modules` + `current_password` | **Admins only**; a blocked module switched on ⇒ `403 AI_MODULE_BLOCKED_BY_PLATFORM`; beyond the platform ⇒ `409 MODULE_NOT_PERMITTED`; audit `AI_SETTINGS_UPDATED` with `supervisor_visible_changed` |
 | `PUT /ai-configuration/cameras/{id}` | five switches + `current_password` | Admins and Supervisors; hidden module switched on by a Supervisor ⇒ `403 AI_MODULE_HIDDEN_FROM_SUPERVISOR` (switched off: ignored, kept as it was); blocked ⇒ `403 AI_MODULE_BLOCKED_BY_PLATFORM` |
 | `PUT /ai-configuration/cameras/bulk` | `{camera_ids: uuid[1..200], mode: "ADD"\|"REMOVE"\|"SET", modules: {key: bool}, current_password}` | `{mode, updated_count, cameras: [CameraAiResponse]}`; own campus, all or nothing (another campus's camera ⇒ `404 CAMERA_NOT_FOUND`); ADD/REMOVE need ≥ 1 module (`409 NO_AI_MODULE_SELECTED`); Supervisors' hidden modules kept; audit `CAMERA_AI_BULK_UPDATED` |
-| `POST /cameras` · `PUT /cameras/{id}` | existing body + optional `ai_modules: {key: bool}` | add without `ai_modules` ⇒ all off; edit without it ⇒ unchanged; keys left out keep their value; same 403 / 409 rules; audit `CAMERA_AI_SETTINGS_UPDATED` (`with_camera_details: true`) |
+| `POST /cameras` · `PUT /cameras/{id}` | existing body + optional `ai_modules: {key: bool}` | **Superseded for `POST /cameras` by D-029 (below): registration takes no `ai_modules` and runs no module.** Edit without `ai_modules` ⇒ unchanged; keys left out keep their value; same 403 / 409 rules; audit `CAMERA_AI_SETTINGS_UPDATED` (`with_camera_details: true`) |
 | `GET /cameras` · `GET /cameras/{id}` · camera responses | — | `ai_modules` (selected, visible to the caller) and `ai_effective_modules`; `null` for roles without AI access |
 | `GET /internal/cameras/{id}/ai-config` | service token | unchanged shape; `modules` now follows the four levels (empty for a camera nobody opted in) |
 | `GET /platform/organizations/{organization_id}` | platform token | adds `ai_permissions: [{module_key, feature, label, core, blocked, platform_enabled, status: ALLOWED\|BLOCKED\|DISABLED_GLOBALLY}]` |
 | `GET /platform/organizations/{organization_id}/ai-permissions` | platform token | `{organization_id, ai_permissions}` |
 | `PUT /platform/organizations/{organization_id}/ai-permissions` | `{module_key, blocked, current_password}` (key or long feature name) | one feature per call; SA-SEC-4 password (wrong ⇒ `403`, counted, audited); unknown module ⇒ `409 UNKNOWN_AI_MODULE`; unknown organization ⇒ `404`; idempotent; audit `ORGANIZATION_AI_PERMISSIONS_UPDATED` (platform log); blocking switches the module off on every camera of the organization, unblocking switches nothing on |
+
+## Camera inventory and location-based Camera IDs (decision D-029, migrations 0034 and 0035)
+
+Admins and Supervisors of the campus; Guards and the Super Admin `403`; another campus's camera `404`. No route ever
+accepts or returns credentials. Camera responses (`<Camera>`) gain `mac_address` (canonical `AA:BB:CC:DD:EE:FF`, null
+only on cameras from before D-029), `assignment_status` (`UNASSIGNED` | `ASSIGNED`) and `camera_code` (null while
+UNASSIGNED); `id` stays the permanent internal ID.
+
+| Route | Body / query | Answer |
+|---|---|---|
+| `POST /cameras` | `{mac_address, connection_type: RTSP\|ONVIF, stream_url, display_name?}` (no location, no `ai_modules`) | `201 <Camera>` UNASSIGNED, every AI module off; MAC accepted with colons or dashes in any case and normalized; `422 INVALID_MAC_ADDRESS`, `STREAM_URL_REQUIRED`, `STREAM_CREDENTIALS_NOT_ALLOWED`; `409 CAMERA_MAC_TAKEN`, `CAMERA_NAME_TAKEN`, `CAMERA_STREAM_TAKEN`; default name `Camera <MAC>`; audit `CAMERA_CREATED` |
+| `PUT /cameras/{id}` | `{display_name, connection_type, stream_url?, mac_address?, ai_modules?}` (no location) | `<Camera>`; the location and Camera ID never change here; switching an AI module on for an UNASSIGNED camera ⇒ `409 CAMERA_NOT_ASSIGNED` |
+| `GET /cameras` | `?q=&assignment_status=ALL\|ASSIGNED\|UNASSIGNED&building_id=&floor_id=&area_id=` | `q` matches the display name, the Camera ID, the MAC address (any separator / case, also part of it), the stream URL or the internal ID |
+| `POST /cameras/generate-id` | `{building_id, floor_id?, area_id?}` | `{camera_code, location}`: the next Camera ID of that exact place (`<BUILDING>-F<FLOOR>-<AREA>-<SEQ>`, perimeter `<PERIMETER>-OUT-<AREA>-<SEQ>`, fallbacks `ALL` without a floor and `GEN` without an area). Each call takes a new number from the place's forward-only counter; a place whose names abbreviate like another place's gets the next free prefix variant (`…-MG2`) |
+| `POST /cameras/{id}/assign` · `POST /cameras/{id}/reassign` | `{location: {building_id, floor_id?, area_id?}, camera_code}` | `<Camera>` ASSIGNED; history entry `ASSIGNED` / `REASSIGNED`; every AI module off (new opt-in); `409 CAMERA_ALREADY_ASSIGNED` (assign) / `CAMERA_NOT_ASSIGNED` (reassign), `CAMERA_CODE_LOCATION_MISMATCH`, `CAMERA_CODE_NOT_GENERATED`, `CAMERA_CODE_ALREADY_USED`; `422 INVALID_CAMERA_CODE`; audit `CAMERA_ASSIGNED` / `CAMERA_REASSIGNED` |
+| `POST /cameras/{id}/unassign` | — | `<Camera>` UNASSIGNED; the Camera ID and location archived in the history and cleared; every AI module off; `409 CAMERA_NOT_ASSIGNED`; audit `CAMERA_UNASSIGNED` |
+| `GET /cameras/{id}/history` | — | newest first: `[{id, camera_id, mac_address, action, camera_code, building_id, floor_id, area_id, location, previous_camera_code, previous_building_id, previous_floor_id, previous_area_id, previous_location, acted_by_name, acted_by_role, acted_at}]`; kept after the camera record is removed |
+| `PUT` / `DELETE /locations/camera-links/{id}` | — | `409 CAMERA_ASSIGNMENT_WORKFLOW_REQUIRED` (another campus's location still `404`); `GET /locations/camera-links` adds `camera_code` |
+
+**Camera IDs on other records (migration 0035):** alerts (also for Guards), cases (the case, its linked alerts,
+evidence, footage gaps and person-search results), recording segments, evidence, notifications, person-search
+observations, results and limitations carry `camera_code` beside `camera_id` and `camera_name` — the Camera ID the
+camera had **at that record's time** (alert raised, evidence saved, segment start, observation, notification), so a
+later reassignment never relabels history; null when the camera was unassigned then. Live cameras and AI
+Configuration cameras carry the current one; chatbot `CAMERA` citations carry `camera_code` when there is one.
+
+## Audit fixes after D-029 (migration 0035)
+
+| Route | Body / query | Answer |
+|---|---|---|
+| `PUT /staff/supervisors/{user_id}` | `{full_name, username, phone_number, current_password}` | Active Admins of the campus only (Supervisors, Guards `403`; Super Admin `403 SUPER_ADMIN_NOT_ALLOWED`; another campus `404`; a Guard `403 SUPERVISOR_ONLY`); `<StaffMember>`; audit `SUPERVISOR_DETAILS_UPDATED` (`fields`) |
+| `PUT /staff/supervisors/{user_id}/password` | `{new_password, current_password}` | `204`; the Supervisor's earlier sessions stop working; pending Supervisor profile changes superseded; audit `SUPERVISOR_PASSWORD_SET` (no secret) |
+| Own profile changes (`/organization-admin/profile`, `/supervisor/profile`, `/guard/profile` `…/changes/{id}/verify`) | unchanged | an applied change writes `PROFILE_UPDATED` with `{changed: [full_name \| username \| email \| phone \| password]}` — names only, never a value, code or token |
+| `GET /manual-reports` | `?q=` (Guard name or Guard ID, description), `guard_id=`, `report_type=` (any case), `building_id=` / `floor_id=` / `area_id=`, `date_from=` / `date_to=` (whole days in the organization's time zone, `date_to` included; of when it happened, else when received) | the filtered list; `422 INVALID_DATE_RANGE` |
+| `GET /notifications` | `?kind=` (`[A-Z_]{3,64}`), `date_from=` / `date_to=` (as above) besides `unread_only`, `limit` | the filtered list |
+| `GET /platform/health` | — | `video_ingestion` / `cv_workers` are `OPERATIONAL` while they reported on cameras in the last 5 minutes (`metrics.cameras_reporting`, `last_report_at`), otherwise `NOT_DEPLOYED` with the last report time; counts only, never a camera or organization |
+
+The deletion export (`app_admin_deletion_export`) lists each camera's `mac_address`, `assignment_status` and
+`camera_code`, and the campus's `camera_assignment_history`.
+
+
+## Sequential Member IDs, 2-file import and Known / Unknown recognition (decision D-030, migration 0036)
+
+**Access.** Every `/personnel…` and `/personnel-imports…` route is **Organization Admin only** (Supervisors and Guards
+`403 PERSONNEL_ADMIN_ONLY`, Super Admin tokens `403 SUPER_ADMIN_NOT_ALLOWED`). All of them except `POST /personnel/unlock`
+and `GET /personnel/summary` also require the page unlock in the header **`X-Personnel-Unlock`** (`403
+PERSONNEL_LOCKED` when missing, expired, for another account, or issued before the last password change).
+Restricted-area routes (`/restricted-access…`) are unchanged.
+
+| Method & path | Body / query | Response |
+|---|---|---|
+| `POST /personnel/unlock` | `{current_password}` | `{unlock_token, expires_at}` (default 15 min, `PERSONNEL_UNLOCK_MINUTES`); `403 CURRENT_PASSWORD_INCORRECT`, `ACCOUNT_LOCKED` (sign-in lockout) |
+| `GET /personnel/summary` | — | `{total_members, last_used_id, next_id}` (no unlock needed) |
+| `GET /personnel` | `?q=` also matches the Member ID (`11` / `011`, exact match first) | rows add `member_number`, `member_id` (`"01"`…), `picture_id` |
+| `GET /personnel/{id}`, writes | — | the full record (Admins), adds `member_number`, `member_id`, `picture_id` (always = `member_number`; null when inactive) |
+| `POST /personnel` | as before (no ID) | the next Member ID is assigned automatically |
+| `DELETE /personnel/{id}` | — | removes the member: INACTIVE, Member ID released, photo deleted, access revoked, later members −1 (Picture IDs too) → `{total_members, last_used_id, next_id}`; `409 PERSONNEL_ALREADY_INACTIVE` |
+| `POST /personnel/{id}/deactivate` / `reactivate` | as before | deactivation also releases the Member ID and renumbers; reactivation takes the next free ID |
+| `POST /personnel-imports` | multipart `file` (+ `sheet_name`, `header_row`) and optional **`pictures`**: one `.zip` or `.jpg`/`.jpeg`/`.png` files named after the Member ID | `ImportDetail`; `batch.picture_count`; `422 INVALID_PICTURE_UPLOAD` (zip and images mixed), `INVALID_PICTURE_ARCHIVE`, `TOO_MANY_PICTURES`, `PICTURES_TOO_LARGE`, `FILE_TOO_LARGE` |
+| `PUT /personnel-imports/{id}/mapping` | target `member_number` ("Member ID") for the sheet's `id` column | issues: `MEMBER_ID_TAKEN`, `MEMBER_ID_NOT_SEQUENTIAL`, `DUPLICATE_IN_FILE`, `INVALID_MEMBER_ID`, `MISSING_PICTURE`, `DUPLICATE_PICTURE`, `UNMATCHED_PICTURE`, `UNMATCHED_PICTURE_NAME`, `INVALID_PICTURE_TYPE`, `INVALID_PICTURE`, `PICTURE_TOO_LARGE` |
+| `GET /personnel-imports/{id}/preview` | — | rows add `member_number` |
+| `POST /personnel-imports/{id}/confirm` | as before | rows + pictures in one transaction; `409 IMPORT_REVALIDATION_FAILED` when IDs changed meanwhile |
+| `GET /live/cameras/{id}/overlay` | — | person boxes: `identity` `KNOWN` (with `member_number`, `member_id`: the **current** Member ID only) or `UNKNOWN`; the three keys are left out on boxes without an identity (as before D-030); `recognition`, `known_count`, `unknown_count`. Never a name, UUID or picture |
+
+**Vision workers** (`X-Service-Token`):
+
+| Method & path | Response |
+|---|---|
+| `GET /internal/cameras/{id}/member-gallery` | `{organization_id, campus_id, restricted_area, members: [{personnel_id, photo_version}]}` — ACTIVE members with a photo in the camera's campus; `409 FACE_RECOGNITION_DISABLED` while face recognition is not effective for the camera (or it is unassigned) |
+| `GET /internal/cameras/{id}/member-gallery/{personnel_id}/photo` | the picture (`image/jpeg` / `image/png`, `no-store`); `404 PHOTO_NOT_FOUND` |
+
+The worker's `overlay.json` adds, per person box, `identity` and (KNOWN) `personnel_id`; the Core API maps it to the
+current Member ID. An UNKNOWN person in a restricted area produces `restricted_area` detections →
+`POST /internal/detections` with `alert_type RESTRICTED_AREA`. Since D-031 the worker may also write `identity:
+"UNDETERMINED"` (no usable face: too small, not frontal, or not found by the face detector); the Core API leaves the
+identity keys out for such boxes, as for boxes without an identity, and an UNDETERMINED person never raises a
+restricted-area detection.
+
+**Switches on the Live page** use the existing `PUT /ai-configuration/cameras/bulk` with `modules: {face_recognition:
+true}`, `mode ADD|REMOVE` and the user's `current_password` (D-028 rules).
+
+## Human-in-the-loop feedback, 24-hour evidence staging and chatbot thumbs (decision D-032, migration 0038)
+
+Added on 2026-12-08. Every new field and body key is **optional**, so older workers, the Guard app and earlier web
+builds keep working unchanged.
+
+**Detection intake** (`POST /internal/detections`, `X-Service-Token`). The body may add:
+
+- `model_version` (≤ 120 characters, e.g. `"weapon-yolo11m-1.0.0"`);
+- `bbox` `{x1, y1, x2, y2, frame_width, frame_height}`: pixels of the snapshot image, with `x2 ≥ x1` and `y2 ≥ y1`;
+- `raw_label` (≤ 64 characters).
+
+`snapshot_ref` (already accepted) is now sent by the worker: `"<camera>/snapshots/<detection id>.jpg"` in the camera's
+`live/` folder. These fields are stored **only for the detection that creates the alert**, together with
+`snapshot_expires_at` = `detected_at` + `ALERT_SNAPSHOT_STAGING_HOURS` (24). A REPEATED / DUPLICATE detection never
+changes them.
+
+**Verdicts:**
+
+| Request | Body | Answer and rules |
+|---|---|---|
+| `POST /alerts/{id}/resolve` | adds `verdict?: CONFIRMED_THREAT` | `422 INVALID_VERDICT` for any other value. The verdict goes to the alert, its `RESOLVED` history event and the `ALERT_RESOLVED` audit metadata |
+| `POST /alerts/{id}/dismiss` | adds `verdict?: FALSE_ALARM \| DUPLICATE \| TEST` | `422 INVALID_VERDICT` for `CONFIRMED_THREAT`. The verdict goes to the event and to `ALERT_DISMISSED` |
+
+`CONFIRMED_THREAT` and `FALSE_ALARM` set `ml_feedback_retained_until` = now + `ALERT_ML_FEEDBACK_RETENTION_DAYS` (30),
+but only while the snapshot is still on disk.
+
+`<Alert>` (every alert response) and a case's linked alerts (`GET /incidents/{id}` → `alerts[]`) add:
+
+- `model_version`, `detection_bbox`, `detection_raw_label` (`<Alert>` only);
+- `verdict`, `snapshot_expired`, `snapshot_expires_at`, `ml_feedback_retained_until`;
+- `vault_snapshot_id`, `vault_clip_id`: the newest vault item of that kind for the alert, or null.
+
+**Evidence staging and the permanent vault.** Admins and Supervisors of the campus; Guards `403`.
+
+| Request | Body / query | Answer |
+|---|---|---|
+| `GET /evidence/staging` | `?limit=200` (1–500) | `[<Alert>]`: the campus's alerts detected in the last `ALERT_SNAPSHOT_STAGING_HOURS`, newest first |
+| `POST /evidence/promote-alert` | `{alert_id, kind?: SNAPSHOT \| CLIP}` (default `SNAPSHOT`) | `201 {created: true, evidence: <Evidence>}` for a new independent vault copy (`promoted_from_alert`), audited as `EVIDENCE_PROMOTED` `{alert_id, evidence_id, kind, alert_type}`; `200 {created: false, evidence}` when the alert already has a vault item of that kind (concurrent requests give one item); `404` for an alert outside the campus; `422 NO_RECORDING` / `503 CLIP_TOOL_UNAVAILABLE` as for `POST /evidence/from-alert` |
+
+**Chatbot feedback:**
+
+| Request | Body | Answer |
+|---|---|---|
+| `PATCH /assistant/messages/{message_id}/feedback` | `{feedback: UP \| DOWN \| null}` (`null` clears it) | `<Message>`. Only the owner's **assistant** answers; anything else `404 ASSISTANT_MESSAGE_NOT_FOUND`. Guards `403 STAFF_ONLY`. Audited as `ASSISTANT_FEEDBACK` `{message_id, feedback}` (category `AI_ASSISTANT`) |
+
+`<Message>` adds `user_feedback` (`UP` / `DOWN` / null) and `feedback_at`.
+
+**Internal** (`X-Service-Token`, called hourly by the storage retention daemon every
+`RETENTION_SNAPSHOT_PURGE_INTERVAL_SECONDS`):
+
+| Request | Answer |
+|---|---|
+| `POST /internal/alerts/purge-snapshots` | `{expired, files_removed, failed}` |
+
+The purge erases the **live-tier** staging JPEGs whose deadline has passed and which have no 30-day review hold
+running, then marks those alerts `snapshot_expired`. It deletes no row and never touches the `evidence` tier.
+
+Settings: `ALERT_SNAPSHOT_STAGING_HOURS` (24, range 1–168) and `ALERT_ML_FEEDBACK_RETENTION_DAYS` (30, range 1–90).

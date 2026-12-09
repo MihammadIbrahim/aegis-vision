@@ -15,9 +15,13 @@ import { AlertChat } from "../components/AlertChat";
 import { AlertMediaCard, EscalationsCard, HandlerCard, LinkedCasesCard } from "../components/AlertOperations";
 import { EscalateDialog } from "../components/EscalateDialog";
 import { SaveEvidenceDialog } from "../../video";
+import { VaultPromotion } from "../../video/components/VaultPromotion";
 import {
   alertLocation,
   ASSESSMENT_LABELS,
+  DISMISS_VERDICTS,
+  RESOLVE_VERDICTS,
+  VERDICT_LABELS,
   eventDetails,
   eventLabel,
   formatConfidence,
@@ -26,7 +30,10 @@ import {
   RECIPIENT_STATE_LABELS,
   ROLE_LABELS,
 } from "../labels";
-import type { Alert, AlertRecipient } from "../types";
+import type { Alert, AlertRecipient, AlertVerdict } from "../types";
+
+const VERDICT_HINT = "Optional. Kept for offline review of the AI models; nothing is learned automatically.";
+import { CameraIdLabel } from "../../cameras/components/CameraIdLabel";
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -88,8 +95,10 @@ export function AlertDetailPage() {
       message: `${a.camera_name}: the alert is closed for everyone and cannot be reopened.`,
       confirmLabel: "Resolve alert",
       reason: { label: "Note", maxLength: 1000 },
+      choice: { label: "Verdict", options: RESOLVE_VERDICTS, hint: VERDICT_HINT },
     });
-    if (answer.confirmed) await run(() => alerts.resolve(a.id, answer.reason), "Alert resolved.");
+    const verdict = (answer.choice ?? null) as AlertVerdict | null;
+    if (answer.confirmed) await run(() => alerts.resolve(a.id, answer.reason, verdict), "Alert resolved.");
   }
 
   async function dismiss(a: Alert) {
@@ -99,8 +108,11 @@ export function AlertDetailPage() {
       confirmLabel: "Dismiss alert",
       tone: "danger",
       reason: { label: "Reason", required: true, maxLength: 1000 },
+      choice: { label: "Verdict", options: DISMISS_VERDICTS, hint: VERDICT_HINT },
     });
-    if (answer.confirmed && answer.reason) await run(() => alerts.dismiss(a.id, answer.reason as string), "Alert dismissed.");
+    const verdict = (answer.choice ?? null) as AlertVerdict | null;
+    if (answer.confirmed && answer.reason)
+      await run(() => alerts.dismiss(a.id, answer.reason as string, verdict), "Alert dismissed.");
   }
 
   if (!alert.data) return alert.error ? <ErrorState error={alert.error} onRetry={refresh} /> : <LoadingState />;
@@ -156,7 +168,9 @@ export function AlertDetailPage() {
             <Row label="Alert ID">
               <span className="mono">{a.id}</span>
             </Row>
-            <Row label="Camera">{a.camera_name}</Row>
+            <Row label="Camera">
+              {a.camera_name} <CameraIdLabel code={a.camera_code} id={a.camera_id} />
+            </Row>
             <Row label="Location">
               {alertLocation(a)}
               {a.location.building_name && <span className="muted small"> ({outdoor ? "outdoor" : "indoor"})</span>}
@@ -170,6 +184,17 @@ export function AlertDetailPage() {
             </Row>
             {closed && <Row label="Closed">{formatDateTime(a.closed_at)}</Row>}
             {closed && <Row label={a.status === "DISMISSED" ? "Reason" : "Note"}>{a.close_note ?? "—"}</Row>}
+            {closed && <Row label="Verdict">{a.verdict ? VERDICT_LABELS[a.verdict] : "Not recorded"}</Row>}
+            {(a.model_version || a.detection_raw_label) && (
+              <Row label="Detector">
+                {[a.detection_raw_label, a.model_version].filter(Boolean).join(" · ")}
+              </Row>
+            )}
+            {staff && (
+              <Row label="Evidence">
+                <VaultPromotion alert={a} onSaved={refresh} />
+              </Row>
+            )}
           </dl>
           <p className="muted small">The location is where the camera was when the alert was raised.</p>
         </section>

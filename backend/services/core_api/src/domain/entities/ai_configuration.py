@@ -133,6 +133,8 @@ class CameraAiState:
     reported_at: datetime | None = None
     updated_by_name: str | None = None
     updated_at: datetime | None = None
+    assigned: bool = True  # an UNASSIGNED camera runs no AI module (decision D-029)
+    camera_code: str | None = None  # the current location-based Camera ID (D-029)
 
 
 @dataclass(frozen=True, slots=True)

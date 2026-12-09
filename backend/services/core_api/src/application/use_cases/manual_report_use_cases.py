@@ -22,6 +22,7 @@ from src.domain.exceptions.domain_errors import (
 from src.domain.repositories.i_audit_log_repo import IOrganizationAuditLog
 from src.domain.repositories.i_manual_report_repo import (
     IManualReportRepository,
+    ReportFilter,
     ReportSubmission,
 )
 from src.domain.repositories.i_unit_of_work import ITransaction
@@ -137,8 +138,10 @@ class ViewManualReports:
         self._reports = reports
         self._storage = storage
 
-    async def list_reports(self, actor: User, *, limit: int, offset: int) -> list[ManualReport]:
-        return await self._reports.list_reports(limit=limit, offset=offset)
+    async def list_reports(
+        self, actor: User, *, limit: int, offset: int, where: ReportFilter | None = None
+    ) -> list[ManualReport]:
+        return await self._reports.list_reports(limit=limit, offset=offset, where=where)
 
     async def get(self, actor: User, report_id: UUID) -> ManualReport:
         report = await self._reports.get(report_id)

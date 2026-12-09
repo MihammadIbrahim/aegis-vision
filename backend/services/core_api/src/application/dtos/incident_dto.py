@@ -88,6 +88,7 @@ class IncidentResponse(_Out):
     occurred_at: datetime
     camera_id: UUID | None
     camera_name: str | None
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID at that time (D-029)")
     building_id: UUID | None
     floor_id: UUID | None
     area_id: UUID | None
@@ -116,6 +117,7 @@ class IncidentResponse(_Out):
             occurred_at=i.occurred_at,
             camera_id=i.camera_id,
             camera_name=i.camera_name,
+            camera_code=i.camera_code,
             building_id=i.location.building_id,
             floor_id=i.location.floor_id,
             area_id=i.location.area_id,
@@ -163,10 +165,18 @@ class LinkedAlertResponse(_Out):
     detection_count: int
     camera_id: UUID | None
     camera_name: str
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID at that time (D-029)")
     location: str | None
     has_snapshot: bool
     linked_by_name: str
     linked_at: datetime
+    # Decision D-032.
+    verdict: str | None = None
+    snapshot_expired: bool = False
+    snapshot_expires_at: datetime | None = None
+    ml_feedback_retained_until: datetime | None = None
+    vault_snapshot_id: UUID | None = None
+    vault_clip_id: UUID | None = None
 
     @classmethod
     def of(cls, a: LinkedAlert) -> "LinkedAlertResponse":
@@ -181,10 +191,17 @@ class LinkedAlertResponse(_Out):
             detection_count=a.detection_count,
             camera_id=a.camera_id,
             camera_name=a.camera_name,
+            camera_code=a.camera_code,
             location=a.location_label,
             has_snapshot=a.has_snapshot,
             linked_by_name=a.linked_by_name,
             linked_at=a.linked_at,
+            verdict=a.verdict,
+            snapshot_expired=a.snapshot_expired,
+            snapshot_expires_at=a.snapshot_expires_at,
+            ml_feedback_retained_until=a.ml_feedback_retained_until,
+            vault_snapshot_id=a.vault_snapshot_id,
+            vault_clip_id=a.vault_clip_id,
         )
 
 
@@ -221,6 +238,7 @@ class LinkedEvidenceResponse(_Out):
     kind: str
     title: str
     camera_name: str
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID at that time (D-029)")
     covers_from: datetime
     covers_to: datetime
     saved_by_name: str
@@ -234,6 +252,7 @@ class LinkedEvidenceResponse(_Out):
             kind=e.kind,
             title=e.title,
             camera_name=e.camera_name,
+            camera_code=e.camera_code,
             covers_from=e.covers_from,
             covers_to=e.covers_to,
             saved_by_name=e.saved_by_name,
@@ -256,6 +275,7 @@ class ParticipantResponse(_Out):
 class FootageGapResponse(_Out):
     camera_id: UUID | None
     camera_name: str
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID at that time (D-029)")
     window_from: datetime
     window_to: datetime
     issue: str = Field(description="NO_RECORDING, PARTIAL_RECORDING, CAMERA_OFFLINE or CAMERA_REMOVED")
@@ -266,6 +286,7 @@ class FootageGapResponse(_Out):
         return cls(
             camera_id=g.camera_id,
             camera_name=g.camera_name,
+            camera_code=g.camera_code,
             window_from=g.window_from,
             window_to=g.window_to,
             issue=g.issue,

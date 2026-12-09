@@ -29,6 +29,7 @@ from src.detection_publisher import (
     SinkUnavailableError,
 )
 from src.detectors.base_detector import Detector
+from src.evidence_snapshots import SnapshotCapturer
 from src.rules import EventRules, RuleStats
 from src.schemas import DetectionEvent, Frame, Track
 from src.tracking.single_tracker import Tracker
@@ -41,6 +42,13 @@ class TrackObserver(Protocol):
     """Receives each sampled frame with its camera-local tracks. Must not modify them."""
 
     def observe(self, frame: Frame, tracks: Sequence[Track]) -> None: ...
+
+
+class TrackAnnotator(Protocol):
+    """Runs after tracking and before the observers and rules; may add derived tracks (Known / Unknown recognition
+    adds a ``restricted_area`` detection for an UNKNOWN person in a restricted area, decision D-030)."""
+
+    def annotate(self, frame: Frame, tracks: Sequence[Track]) -> list[Track]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,8 +107,12 @@ class Pipeline:
         rules: EventRules,
         sink: DetectionSink,
         observers: Sequence[TrackObserver] = (),
+        annotator: TrackAnnotator | None = None,
+        snapshots: SnapshotCapturer | None = None,
     ) -> None:
+        self._snapshots = snapshots  # decision D-032: one JPEG per emitted event, kept only if an alert is created
         self._observers = list(observers)
+        self._annotator = annotator
         self._source = source
         self._detector = detector
         self._tracker = tracker
@@ -127,22 +139,31 @@ class Pipeline:
                 report.detector_ms_total += (time.perf_counter() - t0) * 1000
                 tracks = self._tracker.update(frame.camera_id, frame.index, detections)
                 for track in tracks:
-                    if track.confirmed and track.track_id not in seen_tracks:
+                    if track.confirmed and track.track_id is not None and track.track_id not in seen_tracks:
                         seen_tracks.add(track.track_id)
                         report.tracks_started += 1
+                if self._annotator is not None:
+                    tracks = self._annotator.annotate(frame, tracks)
                 for observer in self._observers:
                     observer.observe(frame, tracks)
                 for event in self._rules.process(frame, tracks):
+                    if self._snapshots is not None:
+                        event = self._snapshots.capture(frame, event)
                     try:
-                        report.delivered.append(self._sink.send(event))
+                        result = self._sink.send(event)
                     except SinkConfigurationError as error:
+                        self._release(event, created=False)
                         report.undelivered.append(Undelivered(event, str(error)))
                         report.stopped_reason = str(error)
                         logger.error("stopping: %s", error)
                         return report
                     except (SinkRejectedError, SinkUnavailableError) as error:
+                        self._release(event, created=False)
                         report.undelivered.append(Undelivered(event, str(error)))
                         logger.error("event %s not delivered: %s", event.detection_id, error)
+                    else:
+                        self._release(event, created=result.outcome == "CREATED")
+                        report.delivered.append(result)
                 if report.stopped_reason:
                     break
         except VideoSourceError as error:
@@ -152,3 +173,12 @@ class Pipeline:
             self._source.close()
             report.wall_seconds = time.perf_counter() - started
         return report
+
+    def _release(self, event: DetectionEvent, *, created: bool) -> None:
+        """A snapshot stays only with the alert it created; otherwise the file this worker wrote is removed."""
+        if self._snapshots is None:
+            return
+        if created:
+            self._snapshots.keep(event)
+        else:
+            self._snapshots.discard(event)

@@ -5,6 +5,11 @@
 * ``ByteTracker``: ByteTrack-style association with Kalman motion prediction, used with the real
   person detector (decision D-015).
 
+* ``PersonOnlyTracker``: runs another tracker (ByteTrack) on persons only. Weapon and fight detections go
+  straight to the rules as untracked detections (``track_id`` None): ByteTrack's thresholds are for persons
+  (a new track needs 0.6), so a knife at 0.55 would otherwise never reach the rules, and a whole-frame fight box
+  is not an object to follow.
+
 Both keep every camera's state separate, and their track IDs are never identities (requirements
 4 B). The same number on two cameras means nothing; linking people across cameras is the future
 Re-ID component's job.
@@ -272,3 +277,21 @@ class ByteTracker:
 
     def reset(self) -> None:
         self._tracks.clear()
+
+
+class PersonOnlyTracker:
+    """Tracks the ``tracked_labels`` (persons) with ``inner``; every other detection is passed through untracked,
+    confirmed, in the same frame (see the module docstring)."""
+
+    def __init__(self, inner: Tracker, tracked_labels: frozenset[str] = frozenset({"person"})) -> None:
+        self.inner = inner
+        self._labels = frozenset(label.lower() for label in tracked_labels)
+
+    def update(self, camera_id: UUID, frame_index: int, detections: list[Detection]) -> list[Track]:
+        people = [d for d in detections if d.label.lower() in self._labels]
+        others = [d for d in detections if d.label.lower() not in self._labels]
+        tracks = self.inner.update(camera_id, frame_index, people)
+        return tracks + [Track(None, d, 1, frame_index, camera_id, True) for d in others]
+
+    def reset(self) -> None:
+        self.inner.reset()

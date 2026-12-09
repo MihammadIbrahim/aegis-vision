@@ -43,6 +43,7 @@ from src.domain.exceptions.domain_errors import (
     ValidationFailed,
     VerificationFailed,
 )
+from src.domain.repositories.i_audit_log_repo import IOrganizationAuditLog
 from src.domain.repositories.i_organization_registration_repo import OtpLimits
 from src.domain.repositories.i_staff_account_repo import (
     FlowOutcome,
@@ -289,13 +290,50 @@ class ResendProfileChangeCodes:
         )
 
 
-class VerifyProfileChange:
-    """Returns whether the password changed (then every earlier session is signed out)."""
+PROFILE_UPDATED = "PROFILE_UPDATED"
+_PROFILE_FIELDS = ("full_name", "username", "email", "phone")
 
-    def __init__(self, repository: ISupervisorProfileRepository, otp: IOtpCodec, transaction: ITransaction) -> None:
+
+class VerifyProfileChange:
+    """Returns whether the password changed (then every earlier session is signed out).
+
+    With ``actor`` and ``audit`` (Admins, Supervisors and Guards changing their own profile), an applied change is
+    written to the organization audit log as PROFILE_UPDATED with the names of the changed fields only — never a
+    value, password, code or token."""
+
+    def __init__(
+        self,
+        repository: ISupervisorProfileRepository,
+        otp: IOtpCodec,
+        transaction: ITransaction,
+        *,
+        actor: User | None = None,
+        audit: IOrganizationAuditLog | None = None,
+    ) -> None:
         self._repository = repository
         self._otp = otp
         self._transaction = transaction
+        self._actor = actor
+        self._audit = audit
+
+    async def _profile(self) -> SupervisorProfile | None:
+        if self._actor is None or self._audit is None:
+            return None
+        return await self._repository.profile(self._actor.id, self._actor.organization_id, self._actor.campus_id)
+
+    async def _record(self, before: SupervisorProfile | None, password_changed: bool) -> None:
+        if self._actor is None or self._audit is None:
+            return
+        after = await self._profile()
+        changed = [
+            f
+            for f in _PROFILE_FIELDS
+            if before is not None and after is not None and getattr(before, f) != getattr(after, f)
+        ]
+        if password_changed:
+            changed.append("password")
+        if changed:
+            await self._audit.record(self._actor, PROFILE_UPDATED, "USER", self._actor.id, {"changed": changed})
 
     async def execute(self, change_id: UUID, otp: str, new_email_otp: str | None) -> bool:
         for code in (otp, new_email_otp):
@@ -315,8 +353,10 @@ class VerifyProfileChange:
                 await self._transaction.commit()  # keeps the counted attempt and the verified registered email
                 raise code_not_verified(new, **_errors())
 
+        before = await self._profile()
         outcome, password_changed = await self._repository.apply(change_id)
         if outcome is FlowOutcome.APPLIED:
+            await self._record(before, password_changed)
             await self._transaction.commit()
             return password_changed
         if outcome is FlowOutcome.EMAIL_NOT_VERIFIED:

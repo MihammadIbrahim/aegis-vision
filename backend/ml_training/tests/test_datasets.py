@@ -8,7 +8,17 @@ from data_utils.cctv_augment import CctvAugmentConfig, CctvClipAugmenter, cctv_i
 from data_utils.common import split_items, stable_split
 from data_utils.reid_datasets import PKSampler, ReidDataset, holdout_identities, parse_cuhk03, parse_market1501, parse_msmt17, relabel, train_transform
 from data_utils.video_clips import ClipDataset, ClipSpec, VideoClipReader, list_videos, make_balanced_sampler, split_counts
-from data_utils.weapon_dataset import convert_dataset, parse_coco, parse_voc, read_yolo_split, verify_layout, write_yolo_dataset
+from data_utils.weapon_dataset import (
+    AnnotatedImage,
+    Box,
+    convert_dataset,
+    parse_coco,
+    parse_voc,
+    read_yolo_split,
+    sequence_key,
+    verify_layout,
+    write_yolo_dataset,
+)
 
 # --- splits -------------------------------------------------------------------------------------------
 
@@ -38,7 +48,8 @@ def test_voc_to_yolo_conversion_maps_classes_keeps_negatives_and_writes_data_yam
     everything = [item for split in ("train", "val", "test") for item in read_yolo_split(out, split)]  # type: ignore[arg-type]
     boxes = {b.label for item in everything for b in item.boxes}
     assert boxes == {"handgun", "knife"}
-    pistol = next(item for item in everything if item.path.name == "a.jpg").boxes[0]
+    pistol = next(item for item in everything if item.path.name.endswith("__a.jpg")).boxes[0]
+    assert all(item.path.name.startswith("voc__") for item in everything)  # every file carries its source tag
     assert (round(pistol.x1), round(pistol.y1), round(pistol.x2), round(pistol.y2)) == (10, 10, 40, 30)  # round-trips through normalised text
     # the same seed gives the same split on a second conversion
     again = convert_dataset(voc_dataset, "voc", tmp_path / "yolo2", class_names=["handgun", "knife"], class_map={"pistol": "handgun", "knife": "knife"}, ratios=(0.5, 0.25, 0.25), seed=1)
@@ -52,6 +63,73 @@ def test_coco_parser_reads_boxes_and_sizes(coco_dataset: Path, tmp_path: Path) -
     assert (gun.x1, gun.y1, gun.x2, gun.y2) == (10, 10, 30, 25)
     report = write_yolo_dataset(items, tmp_path / "out", class_names=["handgun"], class_map={"gun": "handgun"}, ratios=(1.0,))
     assert report.boxes == {"train": 2} and report.dropped_labels == {"person": 1} and report.negatives == {"train": 1}
+
+
+def test_identically_named_files_from_two_sources_never_overwrite_each_other(voc_dataset: Path, tmp_path: Path) -> None:
+    """Two datasets both ship a.jpg … f.jpg with different boxes: both keep their own label file."""
+    import shutil
+
+    second = tmp_path / "other_source"
+    shutil.copytree(voc_dataset, second)
+    for xml in (second / "annotations").glob("*.xml"):  # every box of the second source is a knife
+        xml.write_text(xml.read_text(encoding="utf-8").replace("<name>pistol</name>", "<name>knife</name>"), encoding="utf-8")
+    out = tmp_path / "merged"
+    kwargs = {"class_names": ["handgun", "knife"], "class_map": {"pistol": "handgun", "knife": "knife"}, "ratios": (1.0,)}
+    convert_dataset(voc_dataset, "voc", out, **kwargs)  # type: ignore[arg-type]
+    convert_dataset(second, "voc", out, **kwargs)  # type: ignore[arg-type]
+    labels = {p.name: p.read_text(encoding="utf-8") for p in (out / "labels" / "train").glob("*.txt")}
+    assert len(labels) == 12  # 6 + 6: nothing overwritten
+    assert labels["voc__train__images__a.txt"].startswith("0 ")  # handgun in the first source
+    assert labels["other_source__train__images__a.txt"].startswith("1 ")  # knife in the second
+
+
+def test_a_name_collision_inside_one_conversion_is_an_error(tmp_path: Path) -> None:
+    from data_utils.weapon_dataset import DatasetFormatError
+
+    first, second = tmp_path / "x" / "a.jpg", tmp_path / "y" / "a.jpg"
+    items = [AnnotatedImage(first, 10, 10, [Box("gun", 1, 1, 5, 5)]), AnnotatedImage(second, 10, 10, [])]
+    with pytest.raises(DatasetFormatError):  # both flatten to the same name when no source root is known
+        write_yolo_dataset(items, tmp_path / "out", class_names=["handgun"], class_map={"gun": "handgun"}, ratios=(1.0,))
+
+
+def test_sequence_split_keeps_every_frame_of_a_video_in_one_split(tmp_path: Path) -> None:
+    assert sequence_key(Path("images/train/clip7_frame_0012.jpg")) == sequence_key(Path("images/train/clip7_frame_0099.jpg"))
+    assert sequence_key(Path("clip7_frame_0012.jpg")) != sequence_key(Path("clip8_frame_0012.jpg"))
+    assert sequence_key(Path("0001.jpg")) == sequence_key(Path("0042.jpg")) != sequence_key(Path("0142.jpg"))
+    assert sequence_key(Path("video3/000001.jpg")) != sequence_key(Path("video4/000001.jpg"))  # folder = sequence
+    assert sequence_key(Path("cam1-2024/x_1.jpg"), pattern=r"(?P<seq>cam\d+)") == "cam1"
+    # 20 videos × 30 consecutive frames: with sequence splitting no video spans two splits
+    items = []
+    for video in range(20):
+        for frame in range(30):
+            path = tmp_path / "src" / f"vid{video:02d}_frame_{frame:04d}.jpg"
+            items.append(AnnotatedImage(path, 10, 10, [Box("gun", 1, 1, 5, 5)]))
+    out = tmp_path / "out"
+    report = write_yolo_dataset(items, out, class_names=["handgun"], class_map={"gun": "handgun"}, ratios=(0.6, 0.2, 0.2), seed=3, source_root=tmp_path / "src", source_tag="gdd")
+    assert sum(report.images.values()) == 600 and len(report.images) == 3
+    split_of_video: dict[str, set[str]] = {}
+    for split in ("train", "val", "test"):
+        for label in (out / "labels" / split).glob("*.txt"):
+            split_of_video.setdefault(label.name.split("__")[2][:5], set()).add(split)
+    assert len(split_of_video) == 20 and all(len(splits) == 1 for splits in split_of_video.values())
+    # per-frame hashing (the old behaviour) scatters the frames of a video across splits
+    leaky = write_yolo_dataset(items, tmp_path / "leaky", class_names=["handgun"], class_map={"gun": "handgun"}, ratios=(0.6, 0.2, 0.2), seed=3, source_root=tmp_path / "src", split_by="file")
+    assert sum(leaky.images.values()) == 600
+
+
+def test_detector_training_finds_the_prepared_data_yaml_without_a_data_key(tmp_path: Path) -> None:
+    from training_scripts._ultralytics_common import data_yaml_of
+
+    assert data_yaml_of({"dataset_root": str(tmp_path / "weapons_yolo")}) == (tmp_path / "weapons_yolo" / "data.yaml").resolve()
+    assert data_yaml_of({"data": str(tmp_path / "custom.yaml"), "dataset_root": "ignored"}) == (tmp_path / "custom.yaml").resolve()
+    with pytest.raises(ValueError):
+        data_yaml_of({})
+    for name in ("weapon_yolo11.yaml", "human_yolo.yaml"):  # the shipped configs resolve without a data key
+        from data_utils.common import load_config
+
+        config = load_config(Path(__file__).resolve().parents[1] / "configs" / name)
+        assert data_yaml_of(config).name == "data.yaml"
+    assert load_config(Path(__file__).resolve().parents[1] / "configs" / "human_yolo.yaml")["imgsz"] == 640
 
 
 def test_voc_parser_requires_annotations(tmp_path: Path) -> None:
@@ -116,9 +194,22 @@ def test_other_layouts(tmp_path: Path) -> None:
     assert len(items) == 12 and {i.split for i in items} <= {"train", "val", "test"}
     for folder in ("Fighting", "Normal_Videos_event", "Shoplifting"):
         (tmp_path / "ucf" / folder).mkdir(parents=True)
-        write_clip(tmp_path / "ucf" / folder / "v.avi", frames=12, fps=12, base=5)
+        write_clip(tmp_path / "ucf" / folder / f"{folder}001.avi", frames=60, fps=12, base=5)
+    write_clip(tmp_path / "ucf" / "Fighting" / "Fighting002.avi", frames=12, fps=12, base=9)  # never annotated
+    # Without the temporal annotations a UCF violence video is only a weak, whole-video label: it is left out.
     ucf = list_videos(tmp_path / "ucf", "ucfcrime")
-    assert {(i.path.parent.name, i.label) for i in ucf} == {("Fighting", 1), ("Normal_Videos_event", 0)}  # Shoplifting excluded
+    assert {(i.path.parent.name, i.label) for i in ucf} == {("Normal_Videos_event", 0)}  # Shoplifting excluded
+    notes = tmp_path / "Temporal_Anomaly_Annotation_for_Testing_Videos.txt"
+    notes.write_text("Fighting001.avi  Fighting  40  55  -1  -1\nNormal_Videos_event001.avi  Normal  -1  -1  -1  -1\n")
+    ucf = list_videos(tmp_path / "ucf", "ucfcrime", ucf_annotations=notes)
+    assert {(i.path.name, i.label, i.segments) for i in ucf} == {
+        ("Fighting001.avi", 1, ((40, 55),)),
+        ("Normal_Videos_event001.avi", 0, ()),
+    }
+    spec = ClipSpec(clip_len=4, target_fps=12, size=32, windows_per_video_eval=10, clip_stride_seconds=1 / 12)
+    fight = ClipDataset([i for i in ucf if i.label == 1], spec, train=False)
+    centres = [s.start_frame + 2 for s in fight.samples]  # clip of 4 frames at full rate: centre = start + 4 // 2
+    assert centres and all(40 <= c <= 55 for c in centres)  # every evaluation window shows the annotated fight
 
 
 # --- Re-ID datasets -------------------------------------------------------------------------------------------------

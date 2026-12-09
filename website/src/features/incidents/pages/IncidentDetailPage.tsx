@@ -34,6 +34,8 @@ import {
 } from "../api";
 import { IncidentForm } from "../components/IncidentForm";
 import { AssignDialog, IncidentChat, LinkDialog, StatusDialog, UnlinkButton } from "../components/IncidentParts";
+import { CameraIdLabel } from "../../cameras/components/CameraIdLabel";
+import { VaultPromotion } from "../../video/components/VaultPromotion";
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -82,10 +84,24 @@ export function IncidentDetailPage() {
 
   const alertColumns: Column<LinkedAlert>[] = [
     { key: "type", header: "AI event", render: (a) => <Link to={`/alerts/${a.alert_id}`}><StatusBadge status={a.alert_type} /></Link> },
-    { key: "camera", header: "Camera", render: (a) => `${a.camera_name}${a.location ? ` · ${a.location}` : ""}` },
+    {
+      key: "camera",
+      header: "Camera",
+      render: (a) => (
+        <span className="stack" style={{ gap: 0 }}>
+          <span>{`${a.camera_name}${a.location ? ` · ${a.location}` : ""}`}</span>
+          <CameraIdLabel code={a.camera_code} id={a.camera_id} />
+        </span>
+      ),
+    },
     { key: "when", header: "Detected", render: (a) => `${formatDateTime(a.detected_at)}${a.detection_count > 1 ? ` (${a.detection_count} times)` : ""}` },
     { key: "confidence", header: "Confidence", align: "right", render: (a) => (a.confidence === null ? "—" : `${Math.round(a.confidence * 100)}%`) },
     { key: "status", header: "Alert status", render: (a) => <StatusBadge status={a.status} /> },
+    {
+      key: "vault",
+      header: "Evidence",
+      render: (a) => <VaultPromotion alert={{ ...a, id: a.alert_id }} onSaved={detail.reload} />,
+    },
     { key: "unlink", header: <span className="sr-only">Unlink</span>, render: (a) => <UnlinkButton incident={i} kind="alerts" id={a.alert_id} onDone={detail.reload} /> },
   ];
   const reportColumns: Column<LinkedReport>[] = [
@@ -98,7 +114,16 @@ export function IncidentDetailPage() {
   const evidenceColumns: Column<LinkedEvidence>[] = [
     { key: "title", header: "Evidence", render: (e) => <Link to={`/evidence/${e.evidence_id}`}>{e.title}</Link> },
     { key: "kind", header: "Type", render: (e) => <StatusBadge status={e.kind} /> },
-    { key: "camera", header: "Camera", render: (e) => e.camera_name },
+    {
+      key: "camera",
+      header: "Camera",
+      render: (e) => (
+        <span className="stack" style={{ gap: 0 }}>
+          {e.camera_name}
+          <CameraIdLabel code={e.camera_code} />
+        </span>
+      ),
+    },
     { key: "covers", header: "Covers", render: (e) => formatDateTime(e.covers_from) },
     { key: "by", header: "Saved by", render: (e) => e.saved_by_name },
     { key: "unlink", header: <span className="sr-only">Unlink</span>, render: (e) => <UnlinkButton incident={i} kind="evidence" id={e.evidence_id} onDone={detail.reload} /> },
@@ -139,7 +164,7 @@ export function IncidentDetailPage() {
             <div><dt>Priority</dt><dd><StatusBadge status={i.priority} /></dd></div>
             <div><dt>Happened</dt><dd>{formatDateTime(i.occurred_at)}</dd></div>
             <div><dt>Location</dt><dd>{i.location ?? "—"}</dd></div>
-            <div><dt>Camera</dt><dd>{i.camera_name ?? "—"}</dd></div>
+            <div><dt>Camera</dt><dd>{i.camera_name ?? "—"} <CameraIdLabel code={i.camera_code} id={i.camera_id} /></dd></div>
             <div><dt>Assigned to</dt><dd>{i.assigned_name ?? "Not assigned"}</dd></div>
             {i.closed_at && <div><dt>Closed</dt><dd>{formatDateTime(i.closed_at)}</dd></div>}
             {i.resolution_note && <div><dt>Closing note</dt><dd className="prewrap">{i.resolution_note}</dd></div>}
@@ -158,7 +183,7 @@ export function IncidentDetailPage() {
             <ul className="plain stack" aria-label="Missing or limited footage">
               {d.footage_gaps.map((g, n) => (
                 <li key={`${g.camera_name}-${g.issue}-${n}`} className="notice warning">
-                  <strong>{g.camera_name}</strong> ({formatDateTime(g.window_from)}): {GAP_TEXT[g.issue]}
+                  <strong>{g.camera_name}</strong> <CameraIdLabel code={g.camera_code} id={g.camera_id} /> ({formatDateTime(g.window_from)}): {GAP_TEXT[g.issue]}
                 </li>
               ))}
             </ul>
@@ -215,6 +240,7 @@ export function IncidentDetailPage() {
             {d.person_search.map((p) => (
               <li key={p.result_id} className="row">
                 <StatusBadge status={p.review} /> <span>{p.camera_name}{p.location ? ` · ${p.location}` : ""}</span>
+                <CameraIdLabel code={p.camera_code} />
                 <span className="muted small">
                   {formatDateTime(p.observed_at)} · similarity {p.similarity.toFixed(2)} · reviewed by {p.reviewed_by_name ?? "—"}
                 </span>

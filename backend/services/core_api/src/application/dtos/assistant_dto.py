@@ -2,10 +2,11 @@
 (``website/src/features/assistant/types.ts``) and of the SRS in the Organization Admin page specification."""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, field_validator, model_serializer
+from typing_extensions import TypedDict  # pydantic needs this one on Python 3.11
 
 from src.infrastructure.database.repositories.assistant_repository import MessageRow, SessionRow
 
@@ -38,11 +39,31 @@ class SendMessageRequest(BaseModel):
         return value
 
 
+class CitationJson(TypedDict):
+    """A citation as sent: `camera_code` only on CAMERA references that have one."""
+
+    entity_type: EntityType
+    id: str
+    label: str
+    route: str
+    camera_code: NotRequired[str]
+
+
 class CitationResponse(_Out):
     entity_type: EntityType
     id: str
     label: str
     route: str = Field(description="Web app path of the record, e.g. /incidents/<id>")
+    camera_code: str | None = Field(
+        default=None, description="CAMERA references: the location-based Camera ID (decision D-029); omitted otherwise"
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_missing_code(self, handler: SerializerFunctionWrapHandler) -> CitationJson:
+        data: CitationJson = handler(self)
+        if data.get("camera_code") is None:
+            data.pop("camera_code", None)
+        return data
 
 
 class ToolCallResponse(_Out):
@@ -66,6 +87,8 @@ class AssistantMessageResponse(_Out):
     provider: Provider | None
     model_name: str | None
     created_at: datetime
+    user_feedback: Literal["UP", "DOWN"] | None = Field(default=None, description="D-032: the owner's thumbs")
+    feedback_at: datetime | None = None
 
     @classmethod
     def of(cls, m: MessageRow) -> "AssistantMessageResponse":
@@ -81,6 +104,8 @@ class AssistantMessageResponse(_Out):
             provider=m.provider,  # type: ignore[arg-type]
             model_name=m.model_name,
             created_at=m.created_at,
+            user_feedback=m.user_feedback,  # type: ignore[arg-type]
+            feedback_at=m.feedback_at,
         )
 
 
@@ -143,3 +168,11 @@ class AssistantStatusResponse(_Out):
 class PurgeResponse(_Out):
     deleted: int
     retention_days: int
+
+
+class MessageFeedbackRequest(BaseModel):
+    """Thumbs on an assistant answer (decision D-032): UP, DOWN, or null to clear."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    feedback: Literal["UP", "DOWN"] | None

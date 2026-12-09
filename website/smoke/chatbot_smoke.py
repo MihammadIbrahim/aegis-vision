@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from operations_smoke import Org, detect
+from camera_flow import place
 from personnel_smoke import PASSWORD, Api, check, results
 from realtime_comms_smoke import second_campus
 
@@ -74,7 +75,7 @@ def main() -> int:
     api.call("PUT", f"/locations/guard-assignments/{g1['guard_id']}", where, sup)
     guard1 = org.guard_sign_in(g1["guard_id"], g1_email, "STATIONED")
     guard2 = org.guard_sign_in(g2["guard_id"], g2_email, "STANDBY")
-    _, cam = api.call("POST", "/cameras", {"display_name": "Gate Camera", "connection_type": "RTSP", "location": where}, sup)
+    cam = place(api, sup, "Gate Camera", where)  # D-029: register, Generate ID → Assign
     weapon = detect(args.web, args.token, cam["id"], "WEAPON")["alert_id"]
     detect(args.web, args.token, cam["id"], "FIGHT_VIOLENCE")
     detect(args.web, args.token, cam["id"], "RESTRICTED_AREA")

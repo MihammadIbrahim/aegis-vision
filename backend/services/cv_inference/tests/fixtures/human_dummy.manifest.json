@@ -1,0 +1,71 @@
+{
+  "manifest_version": 1,
+  "version": "test",
+  "framework": "onnx test graph",
+  "file": "human_dummy.onnx",
+  "sha256": "09db180c5f46bf0a3e6540bea400316f0e5de3bcbeb0413eadd2abb870fecb6f",
+  "size_bytes": 464,
+  "dataset": {
+    "note": "none: synthetic test graph"
+  },
+  "training": {
+    "commit": null,
+    "finished_at": null
+  },
+  "metrics": {},
+  "export": {
+    "opset": 17,
+    "dynamic_batch": true,
+    "simplified": false,
+    "parity_max_abs_diff": 0.0,
+    "parity_tolerance": 0.0001,
+    "parity_passed": true,
+    "exported_at": "2026-11-14T00:00:00+00:00",
+    "exporter": "tests/fixtures/make_dummy_models.py"
+  },
+  "license": "test fixture, not a model",
+  "name": "human-dummy",
+  "task": "human_detection",
+  "architecture": "test graph (YOLO11 layout)",
+  "input": {
+    "name": "images",
+    "shape": [
+      "batch",
+      3,
+      640,
+      640
+    ],
+    "layout": "NCHW",
+    "color_order": "RGB",
+    "scale": 0.00392156862745098,
+    "mean": [
+      0,
+      0,
+      0
+    ],
+    "std": [
+      1,
+      1,
+      1
+    ],
+    "letterbox_pad_value": 114
+  },
+  "output": {
+    "name": "output0",
+    "shape": [
+      "batch",
+      5,
+      2
+    ],
+    "format": "ultralytics-detect-v1",
+    "box_format": "xywh-pixels"
+  },
+  "class_labels": [
+    "person"
+  ],
+  "thresholds": {
+    "score": 0.45,
+    "score_person": 0.45,
+    "nms_iou": 0.7
+  }
+}

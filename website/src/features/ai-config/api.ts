@@ -10,6 +10,8 @@ export const MODULE_KEYS: ModuleKey[] = ["human_detection", "person_reid", "weap
 export interface CameraAi {
   camera_id: string;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   location: string | null;
   configured: ModuleSet;
   effective: ModuleSet;
@@ -59,7 +61,23 @@ export interface Overlay {
   frame_width: number | null;
   frame_height: number | null;
   modules: string[];
-  detections: { label: string; confidence: number | null; box: number[]; track_id: number | null; module: string | null }[];
+  detections: OverlayDetection[];
+  /** Known / Unknown recognition (decision D-030). */
+  recognition?: boolean;
+  known_count?: number;
+  unknown_count?: number;
+}
+
+export interface OverlayDetection {
+  label: string;
+  confidence: number | null;
+  box: number[];
+  track_id: number | null;
+  module: string | null;
+  /** Person boxes while recognition runs: KNOWN (with the Member ID only) or UNKNOWN (D-030). */
+  identity?: "KNOWN" | "UNKNOWN" | null;
+  member_number?: number | null;
+  member_id?: string | null;
 }
 
 export const aiConfig = {

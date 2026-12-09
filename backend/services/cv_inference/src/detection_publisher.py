@@ -70,6 +70,33 @@ class DetectionSink(Protocol):
     def close(self) -> None: ...
 
 
+class DetectionBoxPayload(BaseModel):
+    """Mirror of Core API's ``DetectionBox`` (decision D-032): pixels of the snapshot frame and its size."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    x1: float = Field(ge=0, le=100_000)
+    y1: float = Field(ge=0, le=100_000)
+    x2: float = Field(ge=0, le=100_000)
+    y2: float = Field(ge=0, le=100_000)
+    frame_width: int = Field(ge=1, le=100_000)
+    frame_height: int = Field(ge=1, le=100_000)
+
+    @classmethod
+    def of(cls, event: DetectionEvent) -> DetectionBoxPayload | None:
+        box, width, height = event.box, event.frame_width, event.frame_height
+        if box is None or not width or not height:
+            return None
+
+        def clamp(value: float, limit: int) -> float:
+            return round(min(max(float(value), 0.0), float(limit)), 2)
+
+        return cls(
+            x1=clamp(box.x1, width), y1=clamp(box.y1, height), x2=clamp(box.x2, width), y2=clamp(box.y2, height),
+            frame_width=width, frame_height=height,
+        )  # fmt: skip
+
+
 class DetectionPayload(BaseModel):
     """Mirror of Core API's ``DetectionRequest`` (``application/dtos/alert_dto.py``)."""
 
@@ -81,6 +108,10 @@ class DetectionPayload(BaseModel):
     detected_at: datetime
     detection_id: str | None = Field(default=None, min_length=1, max_length=128)
     snapshot_ref: str | None = Field(default=None, max_length=1024)
+    # Decision D-032 (all optional; omitted when unknown).
+    model_version: str | None = Field(default=None, min_length=1, max_length=100)
+    bbox: DetectionBoxPayload | None = None
+    raw_label: str | None = Field(default=None, min_length=1, max_length=100)
 
     @classmethod
     def of(cls, event: DetectionEvent) -> DetectionPayload:
@@ -90,6 +121,10 @@ class DetectionPayload(BaseModel):
             confidence=Decimal(f"{event.confidence:.4f}"),
             detected_at=event.detected_at,
             detection_id=event.detection_id,
+            snapshot_ref=event.snapshot_ref,
+            model_version=(event.model_version or None) and event.model_version[:100],
+            bbox=DetectionBoxPayload.of(event),
+            raw_label=(event.raw_label or None) and event.raw_label[:100],
         )
 
 

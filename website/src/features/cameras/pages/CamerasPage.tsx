@@ -1,4 +1,4 @@
-import { Activity, Cpu, Pencil, Plus, RotateCw, Trash2 } from "lucide-react";
+import { Activity, ArrowLeftRight, Cpu, History, MapPin, MapPinOff, Pencil, Plus, RotateCw, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { Button, DataTable, ErrorState, PageHeader, StatusBadge, useToast, type Column } from "../../../components/ui";
@@ -9,8 +9,11 @@ import { aiConfig, SHORT_LABELS } from "../../ai-config/api";
 import { LocationPicker, locations, NO_LOCATION, type LocationValue } from "../../locations";
 import { live, statusHint, type CameraStatus } from "../../video";
 import { cameras } from "../api";
+import { AssignDialog, type AssignMode } from "../components/AssignDialog";
 import { BulkAiDialog } from "../components/BulkAiDialog";
 import { CameraDialog } from "../components/CameraDialog";
+import { HistoryDialog } from "../components/HistoryDialog";
+import { InventoryDialog } from "../components/InventoryDialog";
 import type { Camera, CameraQuery } from "../types";
 
 /** How long typing pauses before the search is sent. */
@@ -32,9 +35,25 @@ function AiPills({ camera }: { camera: Camera }) {
   );
 }
 
-function toQuery(q: string, location: LocationValue): CameraQuery {
+type StatusFilter = "ALL" | "ASSIGNED" | "UNASSIGNED";
+
+/** ASSIGNED with the active Camera ID and the full Building › Floor › Area path, or UNASSIGNED (decision D-029). */
+function Assignment({ camera }: { camera: Camera }) {
+  if (camera.assignment_status !== "ASSIGNED") return <StatusBadge status="UNASSIGNED" />;
+  const l = camera.location;
+  return (
+    <span className="stack" style={{ gap: 0 }}>
+      <StatusBadge status="ASSIGNED" />
+      <span className="mono small" style={{ whiteSpace: "nowrap" }}>{camera.camera_code}</span>
+      {l && <span className="small">{formatLocationPath(l.building_name, l.floor_name, l.area_name)}</span>}
+    </span>
+  );
+}
+
+function toQuery(q: string, status: StatusFilter, location: LocationValue): CameraQuery {
   return {
     q: q.trim() || undefined,
+    assignment_status: status === "ALL" ? undefined : status,
     building_id: location.building_id || undefined,
     floor_id: location.floor_id || undefined,
     area_id: location.area_id || undefined,
@@ -42,15 +61,23 @@ function toQuery(q: string, location: LocationValue): CameraQuery {
 }
 
 /** Camera Management for the signed-in Admin or Supervisor's own campus (D-012), with each camera's
- * online/offline status and a connection test (D-023). Live video is on the Live Cameras page. */
+ * online/offline status and a connection test (D-023). Live video is on the Live Cameras page.
+ *
+ * Camera inventory (D-029): cameras are added to the inventory UNASSIGNED by MAC address, then assigned to a place
+ * with a generated, copyable location-based Camera ID; assigned cameras can be unassigned or reassigned, and every
+ * camera's Camera ID history can be viewed. Search finds MAC addresses (any separator or case) and Camera IDs. */
 export function CamerasPage() {
   const toast = useToast();
   const { confirm, dialog: confirmDialog } = useConfirm();
   const tree = useAsync(() => locations.tree(), []);
   const [text, setText] = useState("");
   const [q, setQ] = useState("");
+  const [status, setStatus] = useState<StatusFilter>("ALL");
   const [location, setLocation] = useState<LocationValue>(NO_LOCATION);
-  const [editing, setEditing] = useState<Camera | "new" | null>(null);
+  const [editing, setEditing] = useState<Camera | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [assigning, setAssigning] = useState<{ mode: AssignMode; camera?: Camera } | null>(null);
+  const [historyOf, setHistoryOf] = useState<Camera | null>(null);
   // AI features (D-028): the campus's AI configuration for the dialogs; selection for bulk assignment.
   const ai = useAsync(() => aiConfig.get(), []);
   const [selected, setSelected] = useState<string[]>([]);
@@ -61,11 +88,13 @@ export function CamerasPage() {
     return () => window.clearTimeout(timer);
   }, [text]);
 
-  const query = toQuery(q, location);
-  const list = useAsync(() => cameras.list(query), [query.q, query.building_id, query.floor_id, query.area_id]);
+  const query = toQuery(q, status, location);
+  const list = useAsync(() => cameras.list(query), [query.q, query.assignment_status, query.building_id, query.floor_id, query.area_id]);
+  // Unassigned cameras to choose from in the Assign dialog (the whole inventory, whatever the filters).
+  const pool = useAsync(() => cameras.list({ assignment_status: "UNASSIGNED" }), []);
   const statuses = useAsync(() => live.cameras(), []);
   const [testing, setTesting] = useState<string | null>(null);
-  const filtered = Boolean(query.q || query.building_id);
+  const filtered = Boolean(query.q || query.building_id || query.assignment_status);
   const statusOf = (id: string): CameraStatus | undefined => statuses.data?.find((m) => m.camera.id === id)?.status;
 
   async function testConnection(camera: Camera) {
@@ -81,16 +110,49 @@ export function CamerasPage() {
     }
   }
 
-  async function save(body: Parameters<typeof cameras.create>[0]) {
-    if (editing === "new") await cameras.create(body);
-    else if (editing) await cameras.update(editing.id, body);
-    toast("success", editing === "new" ? `${body.display_name} added.` : "Changes saved.");
-    setEditing(null);
+  function reloadAll() {
     list.reload();
+    pool.reload();
+  }
+
+  async function save(body: Parameters<typeof cameras.update>[1]) {
+    if (!editing) return;
+    await cameras.update(editing.id, body);
+    toast("success", "Changes saved.");
+    setEditing(null);
+    reloadAll();
+  }
+
+  async function register(body: Parameters<typeof cameras.register>[0]) {
+    const created = await cameras.register(body);
+    toast("success", `${created.display_name} added to the inventory (unassigned).`);
+    setAdding(false);
+    reloadAll();
+  }
+
+  async function unassign(camera: Camera) {
+    const place = camera.location ? formatLocationPath(camera.location.building_name, camera.location.floor_name, camera.location.area_name) : "";
+    const { confirmed } = await confirm({
+      title: `Unassign ${camera.display_name}?`,
+      message: `This clears its location (${place}), its active Camera ID ${camera.camera_code ?? ""} and switches off all its AI features. The camera goes back to the unassigned inventory. Its Camera ID history, alerts, recordings, evidence and incidents are kept.`,
+      confirmLabel: "Unassign",
+      tone: "danger",
+    });
+    if (!confirmed) return;
+    try {
+      await cameras.unassign(camera.id);
+      toast("success", `${camera.display_name} is unassigned; ${camera.camera_code ?? "its Camera ID"} is kept in its history.`);
+      setSelected((all) => all.filter((id) => id !== camera.id));
+      reloadAll();
+      ai.reload();
+    } catch (e) {
+      toast("error", e instanceof Error ? e.message : String(e));
+    }
   }
 
   const visible = list.data ?? [];
-  const visibleIds = visible.map((c) => c.id);
+  // AI features need an assigned camera (D-029), so only assigned cameras can be selected for bulk assignment.
+  const visibleIds = visible.filter((c) => c.assignment_status === "ASSIGNED").map((c) => c.id);
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.includes(id));
   const toggleOne = (id: string, on: boolean) => setSelected(on ? [...selected, id] : selected.filter((x) => x !== id));
   const toggleVisible = (on: boolean) =>
@@ -107,7 +169,7 @@ export function CamerasPage() {
     try {
       await cameras.remove(camera.id);
       toast("success", `${camera.display_name} removed.`);
-      list.reload();
+      reloadAll();
     } catch (e) {
       toast("error", e instanceof Error ? e.message : String(e));
     }
@@ -123,13 +185,21 @@ export function CamerasPage() {
               <input type="checkbox" aria-label="Select all visible cameras" checked={allVisibleSelected} onChange={(e) => toggleVisible(e.target.checked)} />
             ),
             render: (c: Camera) => (
-              <input type="checkbox" aria-label={`Select ${c.display_name}`} checked={selected.includes(c.id)} onChange={(e) => toggleOne(c.id, e.target.checked)} />
+              <input
+                type="checkbox"
+                aria-label={`Select ${c.display_name}`}
+                title={c.assignment_status === "ASSIGNED" ? undefined : "Assign the camera to a location before selecting AI features"}
+                disabled={c.assignment_status !== "ASSIGNED"}
+                checked={selected.includes(c.id)}
+                onChange={(e) => toggleOne(c.id, e.target.checked)}
+              />
             ),
           },
         ]
       : []),
     { key: "name", header: "Camera", render: (c) => <strong>{c.display_name}</strong> },
-    { key: "id", header: "Camera ID", render: (c) => <span className="mono small">{c.id}</span> },
+    { key: "mac", header: "MAC address", render: (c) => (c.mac_address ? <span className="mono small">{c.mac_address}</span> : <span className="muted">Not set</span>) },
+    { key: "assignment", header: "Assignment · Camera ID", render: (c) => <Assignment camera={c} /> },
     { key: "type", header: "Connection", render: (c) => c.connection_type },
     {
       key: "url",
@@ -155,18 +225,29 @@ export function CamerasPage() {
     { key: "ai", header: "AI features", render: (c) => <AiPills camera={c} /> },
     { key: "env", header: "Environment", render: (c) => (c.environment ? <StatusBadge status={c.environment} /> : <span className="muted">—</span>) },
     {
-      key: "location",
-      header: "Location",
-      render: (c) =>
-        c.location ? formatLocationPath(c.location.building_name, c.location.floor_name, c.location.area_name) : <span className="muted">No location</span>,
-    },
-    {
       key: "actions",
       header: "Actions",
       render: (c) => (
         <div className="actions nowrap">
           <Button variant="ghost" size="sm" icon={Activity} aria-label={`Test connection of ${c.display_name}`} loading={testing === c.id} disabled={!c.stream_url} onClick={() => testConnection(c)}>
             Test
+          </Button>
+          {c.assignment_status === "ASSIGNED" ? (
+            <>
+              <Button variant="ghost" size="sm" icon={ArrowLeftRight} aria-label={`Reassign ${c.display_name}`} onClick={() => setAssigning({ mode: "reassign", camera: c })}>
+                Reassign
+              </Button>
+              <Button variant="ghost" size="sm" icon={MapPinOff} aria-label={`Unassign ${c.display_name}`} onClick={() => void unassign(c)}>
+                Unassign
+              </Button>
+            </>
+          ) : (
+            <Button variant="ghost" size="sm" icon={MapPin} aria-label={`Assign ${c.display_name}`} onClick={() => setAssigning({ mode: "assign", camera: c })}>
+              Assign
+            </Button>
+          )}
+          <Button variant="ghost" size="sm" icon={History} aria-label={`Camera ID history of ${c.display_name}`} onClick={() => setHistoryOf(c)}>
+            History
           </Button>
           <Button variant="ghost" size="sm" icon={Pencil} aria-label={`Edit ${c.display_name}`} onClick={() => setEditing(c)}>
             Edit
@@ -183,27 +264,36 @@ export function CamerasPage() {
     <section>
       <PageHeader
         title="Cameras"
-        description="CCTV cameras of this campus, where they are and whether they are online. Live video is on the Live Cameras page."
+        description="CCTV cameras of this campus: the unassigned inventory, where assigned cameras are with their Camera ID, and whether they are online. Live video is on the Live Cameras page."
         actions={
           <>
-            <Button variant="secondary" icon={RotateCw} onClick={() => { list.reload(); statuses.reload(); }} loading={list.loading && Boolean(list.data)}>
+            <Button variant="secondary" icon={RotateCw} onClick={() => { reloadAll(); statuses.reload(); }} loading={list.loading && Boolean(list.data)}>
               Refresh
             </Button>
-            <Button icon={Plus} onClick={() => setEditing("new")}>
-              Add camera
+            <Button variant="secondary" icon={MapPin} onClick={() => setAssigning({ mode: "assign" })}>
+              Assign camera
+            </Button>
+            <Button icon={Plus} onClick={() => setAdding(true)}>
+              Add to inventory
             </Button>
           </>
         }
       />
       <div className="filters" role="search" aria-label="Find cameras">
-        <input type="search" aria-label="Search" placeholder="Name, Camera ID or stream address" value={text} maxLength={200} onChange={(e) => setText(e.target.value)} />
+        <input type="search" aria-label="Search" placeholder="MAC address, Camera ID, name or stream URL" value={text} maxLength={200} onChange={(e) => setText(e.target.value)} />
+        <select aria-label="Assignment status" value={status} onChange={(e) => setStatus(e.target.value as StatusFilter)}>
+          <option value="ALL">All</option>
+          <option value="ASSIGNED">Assigned</option>
+          <option value="UNASSIGNED">Unassigned</option>
+        </select>
         <LocationPicker tree={tree.data ?? []} value={location} onChange={setLocation} />
-        {(text || location.building_id) && (
+        {(text || location.building_id || status !== "ALL") && (
           <Button
             variant="ghost"
             onClick={() => {
               setText("");
               setQ("");
+              setStatus("ALL");
               setLocation(NO_LOCATION);
             }}
           >
@@ -250,9 +340,24 @@ export function CamerasPage() {
           )}
         </>
       )}
-      {editing && (
-        <CameraDialog camera={editing === "new" ? undefined : editing} tree={tree.data ?? []} ai={ai.data} onClose={() => setEditing(null)} onSave={save} />
+      {editing && <CameraDialog camera={editing} ai={ai.data} onClose={() => setEditing(null)} onSave={save} />}
+      {adding && <InventoryDialog onClose={() => setAdding(false)} onSave={register} />}
+      {assigning && (
+        <AssignDialog
+          mode={assigning.mode}
+          camera={assigning.camera}
+          candidates={pool.data ?? []}
+          tree={tree.data ?? []}
+          onClose={() => setAssigning(null)}
+          onDone={(done) => {
+            toast("success", `${done.display_name} ${assigning.mode === "reassign" ? "reassigned" : "assigned"} as ${done.camera_code ?? ""}.`);
+            setAssigning(null);
+            reloadAll();
+            ai.reload();
+          }}
+        />
       )}
+      {historyOf && <HistoryDialog camera={historyOf} onClose={() => setHistoryOf(null)} />}
       {bulkOpen && ai.data && (
         <BulkAiDialog
           ai={ai.data}

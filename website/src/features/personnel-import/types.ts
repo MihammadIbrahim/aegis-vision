@@ -26,6 +26,8 @@ export interface ImportBatch {
   confirmed_at: string | null;
   rolled_back_by: string | null;
   rolled_back_at: string | null;
+  /** Pictures uploaded with the sheet (2-file import, D-030); null for a sheet alone. */
+  picture_count?: number | null;
 }
 
 export type Confidence = "PROFILE" | "EXACT" | "SYNONYM" | "FUZZY" | "NONE";
@@ -66,4 +68,6 @@ export interface PreviewRow {
   category: string;
   values: Record<string, unknown>;
   location: Record<string, string | null>;
+  /** The Member ID this row gets (D-030). */
+  member_number?: number | null;
 }

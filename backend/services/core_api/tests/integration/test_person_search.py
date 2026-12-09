@@ -49,7 +49,13 @@ def jpeg(color: str = "red") -> str:
 
 
 async def observe(
-    client: AsyncClient, camera: UUID, track: int, vector: list[float], at: datetime | None = None, crop: bool = True
+    client: AsyncClient,
+    camera: UUID,
+    track: int,
+    vector: list[float],
+    at: datetime | None = None,
+    crop: bool = True,
+    model: str = "osnet-test-1",
 ):  # type: ignore[no-untyped-def]
     return await client.post(
         f"{API}/internal/reid/observations",
@@ -58,7 +64,7 @@ async def observe(
             "track_id": track,
             "observed_at": (at or datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
             "embedding": vector,
-            "model_version": "osnet-test-1",
+            "model_version": model,
             "quality": 0.9,
             "crop_jpeg_base64": jpeg() if crop else None,
         },
@@ -159,6 +165,21 @@ async def test_search_by_an_observed_person_with_bands_review_case_link_and_evid
     actions = {r[0] for r in owner_query("SELECT action FROM organization_audit_logs WHERE category = "
                                          "'PERSON_SEARCH'")}  # fmt: skip
     assert {"PERSON_SEARCH_RUN", "PERSON_SEARCH_REVIEWED", "PERSON_SEARCH_LINKED"} <= actions
+
+
+async def test_only_vectors_of_the_same_reid_model_are_compared(
+    ops_client: AsyncClient, site: dict[str, Any], owner_query
+) -> None:
+    """Decision D-031 (index 0037): another model's vectors are not comparable, so they are never searched."""
+    client, sa = ops_client, site["sa"]
+    cam1, cam2 = site["camera_a"], second_camera(owner_query, site)
+    base = unit([random.Random(11).gauss(0, 1) for _ in range(512)])
+    reference = await recorded(client, cam1, 1, base)
+    same_model = await recorded(client, cam2, 5, near(base, 0.95, 12))
+    await recorded(client, cam2, 6, near(base, 0.97, 13), model="r50ibn-run-2")  # closer, but another model
+    search = await ok(client, sa, "POST", "/person-search/observation", {"observation_id": reference})
+    assert [c["observation_id"] for c in search["candidates"]] == [same_model]
+    assert search["searched_observations"] == 1
 
 
 async def test_limitations_disabled_cameras_and_expiry(

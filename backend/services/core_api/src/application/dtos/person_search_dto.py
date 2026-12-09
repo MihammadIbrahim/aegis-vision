@@ -21,6 +21,7 @@ class ObservationResponse(_Out):
     id: UUID
     camera_id: UUID
     camera_name: str
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID at that time (D-029)")
     location: str | None
     track_id: int
     observed_at: datetime
@@ -34,6 +35,7 @@ class ObservationResponse(_Out):
             id=o.id,
             camera_id=o.camera_id,
             camera_name=o.camera_name,
+            camera_code=o.camera_code,
             location=o.location_label,
             track_id=o.track_id,
             observed_at=o.observed_at,
@@ -46,12 +48,15 @@ class ObservationResponse(_Out):
 class LimitationResponse(_Out):
     camera_id: UUID | None
     camera_name: str
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID at that time (D-029)")
     issue: str = Field(description="CAMERA_OFFLINE, REID_OFF or NO_OBSERVATIONS")
     detail: str | None
 
     @classmethod
     def of(cls, x: Limitation) -> "LimitationResponse":
-        return cls(camera_id=x.camera_id, camera_name=x.camera_name, issue=x.issue, detail=x.detail)
+        return cls(
+            camera_id=x.camera_id, camera_name=x.camera_name, camera_code=x.camera_code, issue=x.issue, detail=x.detail
+        )
 
 
 class CandidateResponse(_Out):
@@ -61,6 +66,7 @@ class CandidateResponse(_Out):
     observation_id: UUID | None
     camera_id: UUID | None
     camera_name: str
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID at that time (D-029)")
     location: str | None
     track_id: int | None
     observed_at: datetime
@@ -84,6 +90,7 @@ class CandidateResponse(_Out):
             observation_id=c.observation_id,
             camera_id=c.camera_id,
             camera_name=c.camera_name,
+            camera_code=c.camera_code,
             location=c.location_label,
             track_id=c.track_id,
             observed_at=c.observed_at,

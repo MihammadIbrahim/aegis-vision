@@ -1,7 +1,15 @@
 import { api } from "../../api/client";
-import type { AssistantExchange, AssistantSession, AssistantSessionDetail, AssistantStatus } from "./types";
+import type {
+  AssistantExchange,
+  AssistantMessage,
+  AssistantSession,
+  AssistantSessionDetail,
+  AssistantStatus,
+  MessageFeedback,
+} from "./types";
 
-/** Every /api/v1/assistant route the web app uses (decision D-027). Read-only: nothing here changes a record. */
+/** Every /api/v1/assistant route the web app uses (decision D-027). Read-only: nothing here changes a record, except
+ * the owner's own thumbs on an answer (decision D-032). */
 export const assistantApi = {
   status: () => api<AssistantStatus>("/assistant/status"),
   sessions: () => api<AssistantSession[]>("/assistant/sessions"),
@@ -13,6 +21,9 @@ export const assistantApi = {
     api<AssistantExchange>(`/assistant/sessions/${id}/messages`, { json: { content } }),
   investigate: (incidentId: string) =>
     api<AssistantExchange>(`/assistant/incidents/${incidentId}/investigate`, { method: "POST" }),
+  /** D-032: thumbs up / down on an own answer; null clears it. */
+  feedback: (messageId: string, feedback: MessageFeedback | null) =>
+    api<AssistantMessage>(`/assistant/messages/${messageId}/feedback`, { method: "PATCH", json: { feedback } }),
 };
 
 /** Starter prompts, one or two per capability area. */

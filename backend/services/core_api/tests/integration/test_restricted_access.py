@@ -18,7 +18,7 @@ from tests.integration.test_ownership_and_deletion import (
     headers,
     ucp,  # noqa: F401  (a fixture, used by name)
 )
-from tests.integration.test_personnel import register
+from tests.integration.test_personnel import register, unlocked
 
 R = "/api/v1/restricted-access"
 
@@ -180,7 +180,7 @@ async def test_grant_rules(registration_client: AsyncClient, ucp: dict[str, Any]
         {"personnel_id": person, "area_ids": [site["network"]], "valid_until": "2030-01-01T00:00:00"},
     )
     assert naive.status_code == 422  # times must carry a time zone
-    await registration_client.post(f"/api/v1/personnel/{person}/deactivate", headers=headers(a))
+    await registration_client.post(f"/api/v1/personnel/{person}/deactivate", headers=unlocked(a))
     await refused({"area_ids": [site["network"]]}, 409, "PERSONNEL_INACTIVE")
 
 
@@ -266,7 +266,7 @@ async def test_access_check_decisions(
     await ok(registration_client, a, "POST", f"/grants/{grant['id']}/revoke")
     assert await decision(monday_10) == "NO_PERMISSION"
     await ok(registration_client, a, "POST", "/grants", {"personnel_id": person, "area_ids": [site["server"]]})
-    await registration_client.post(f"/api/v1/personnel/{person}/deactivate", headers=headers(a))
+    await registration_client.post(f"/api/v1/personnel/{person}/deactivate", headers=unlocked(a))
     assert await decision(monday_10) == "PERSONNEL_INACTIVE"
 
 
@@ -278,12 +278,12 @@ async def test_deactivation_revokes_access_and_restricted_areas_keep_their_histo
     await ok(registration_client, a, "POST", "/grants", {"personnel_id": person, "area_ids": [site["server"]]})
     busy = await call(registration_client, a, "DELETE", f"/areas/{site['server']}")
     assert busy.status_code == 409 and busy.json()["code"] == "AREA_HAS_ACTIVE_ACCESS"
-    off = await registration_client.post(f"/api/v1/personnel/{person}/deactivate", headers=headers(a))
+    off = await registration_client.post(f"/api/v1/personnel/{person}/deactivate", headers=unlocked(a))
     assert off.status_code == 200
     grants = await ok(registration_client, a, "GET", f"/personnel/{person}/grants", params={"include_revoked": "true"})
     assert [(g["status"], g["revoke_reason"]) for g in grants] == [("REVOKED", "Personnel record deactivated.")]
     # The person stays in the directory (inactive), so history and alerts stay valid.
-    listing = await registration_client.get("/api/v1/personnel", params={"status": "INACTIVE"}, headers=headers(a))
+    listing = await registration_client.get("/api/v1/personnel", params={"status": "INACTIVE"}, headers=unlocked(a))
     assert [p["full_name"] for p in listing.json()["items"]] == ["Imran Engineer"]
     # A restricted area with access history cannot be deleted from Location Management.
     await ok(registration_client, a, "DELETE", f"/areas/{site['server']}")

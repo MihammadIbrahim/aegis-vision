@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+from camera_flow import place
 from personnel_smoke import PASSWORD, Api, check, code_for, results
 
 
@@ -160,9 +161,8 @@ def main() -> int:
     guard1 = a.guard_sign_in(g1["guard_id"], g1_email, "STATIONED")
     check(api.call("GET", "/guard/dashboard", token=guard1)[1]["dashboard"] == "STATIONED_MONITORING",
           "Guard 1 signs in again as Stationed (Stationed Monitoring Dashboard)")
-    _, cam = api.call("POST", "/cameras", {"display_name": "Gate Camera", "connection_type": "RTSP", "location": where}, sup)
-    _, cam2 = api.call("POST", "/cameras", {"display_name": "Lobby Camera", "connection_type": "ONVIF",
-                                            "location": {"building_id": block["id"]}}, sup)
+    cam = place(api, sup, "Gate Camera", where)  # D-029: register, Generate ID → Assign
+    cam2 = place(api, sup, "Lobby Camera", {"building_id": block["id"]}, kind="ONVIF")
 
     # --- Detections become alerts ----------------------------------------------------------------------
     weapon = detect(args.web, args.token, cam["id"], "WEAPON")["alert_id"]

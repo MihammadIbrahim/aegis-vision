@@ -346,7 +346,7 @@ const PATH = { level: "BUILDING", building_id: "b1", building_name: "Admin Block
 describe("Locations, import mappings, Guard IDs and user records", () => {
   it("lists cameras and Stationed Guards by location and removes a Guard's post after confirmation", async () => {
     const calls = mockApi([
-      { method: "GET", url: /\/locations\/camera-links$/, body: [{ camera_id: "c1", display_name: "Gate Camera", location: PATH }] },
+      { method: "GET", url: /\/locations\/camera-links$/, body: [{ camera_id: "c1", display_name: "Gate Camera", camera_code: "AB-ALL-GEN-001", location: PATH }] },
       { method: "GET", url: /\/locations\/guard-assignments$/, body: [{ guard_id: "GRD-1", full_name: "Bilal Guard", location: PATH }] },
       { method: "DELETE", url: /\/locations\/guard-assignments\/GRD-1$/, status: 204, body: null },
     ]);

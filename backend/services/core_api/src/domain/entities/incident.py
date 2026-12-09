@@ -126,6 +126,7 @@ class Incident:
     alert_count: int = 0
     report_count: int = 0
     evidence_count: int = 0
+    camera_code: str | None = None  # the location-based Camera ID at that time (D-029); None while unassigned
 
     @property
     def reference(self) -> str:
@@ -164,6 +165,14 @@ class LinkedAlert:
     has_snapshot: bool
     linked_by_name: str
     linked_at: datetime
+    camera_code: str | None = None  # the location-based Camera ID at that time (D-029); None while unassigned
+    # Decision D-032: the verdict and where the alert's evidence stands (24-hour staging or the permanent vault).
+    verdict: str | None = None
+    snapshot_expired: bool = False
+    snapshot_expires_at: datetime | None = None
+    ml_feedback_retained_until: datetime | None = None
+    vault_snapshot_id: UUID | None = None
+    vault_clip_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +200,7 @@ class LinkedEvidence:
     saved_by_name: str
     saved_at: datetime
     media_type: str
+    camera_code: str | None = None  # the location-based Camera ID at that time (D-029); None while unassigned
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +222,7 @@ class FootageGap:
     window_to: datetime
     issue: str  # NO_RECORDING | PARTIAL_RECORDING | CAMERA_OFFLINE | CAMERA_REMOVED
     covered_seconds: float = 0.0
+    camera_code: str | None = None  # the location-based Camera ID at that time (D-029); None while unassigned
 
 
 @dataclass(frozen=True, slots=True)

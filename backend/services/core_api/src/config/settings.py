@@ -129,17 +129,22 @@ class Settings(BaseSettings):
     live_snapshot_stale_seconds: int = Field(default=15, ge=1, le=600)  # older live frames are not served
     # Automatic escalation of unacknowledged alerts (decision D-024): how often the API checks; 0 = never.
     alert_escalation_poll_seconds: int = Field(default=15, ge=0, le=3600)
-    # Person Search (decision D-024): the Re-ID model for photo search, and the result bands when no
-    # model manifest gives them. Observations come from the vision workers.
+    # Person Search (decisions D-024, D-031): the Re-ID model for photo search. The result bands are the model
+    # manifest's calibrated ``likely_match`` / ``uncertain``; these settings override them only when set (without a
+    # loadable manifest the defaults 0.75 / 0.55 apply). Observations come from the vision workers.
     reid_model_manifest: str | None = None
-    reid_likely_threshold: float = Field(default=0.75, gt=0, le=1)
-    reid_uncertain_threshold: float = Field(default=0.55, gt=0, le=1)
+    reid_likely_threshold: float | None = Field(default=None, gt=0, le=1)
+    reid_uncertain_threshold: float | None = Field(default=None, gt=0, le=1)
     person_search_max_results: int = Field(default=50, ge=1, le=500)
     camera_health_check_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
     ffmpeg_path: str = "ffmpeg"  # evidence clips and snapshots are cut with ffmpeg
     evidence_clip_pre_seconds: int = Field(default=10, ge=0, le=300)  # from an alert: before the detection
     evidence_clip_post_seconds: int = Field(default=20, ge=1, le=600)  # ... and after its last detection
     evidence_clip_max_seconds: int = Field(default=300, ge=5, le=3600)  # longest clip from playback
+    # Decision D-032: a detector snapshot is temporary (staging) for this many hours unless it is saved to the
+    # vault; a CONFIRMED_THREAT / FALSE_ALARM verdict keeps it for offline model review this many days.
+    alert_snapshot_staging_hours: int = Field(default=24, ge=1, le=168)
+    alert_ml_feedback_retention_days: int = Field(default=30, ge=1, le=90)
     storage_node_name: str = "primary"
     manual_report_photo_max_bytes: int = Field(default=5_000_000, ge=10_000, le=20_000_000)
 
@@ -195,6 +200,10 @@ class Settings(BaseSettings):
     personnel_import_file_retention_hours: int = Field(default=72, ge=1, le=24 * 90)
     personnel_import_chunk_rows: int = Field(default=1000, ge=50, le=20_000)
     personnel_photo_max_bytes: int = Field(default=5_000_000, ge=10_000, le=20_000_000)
+    # Decision D-030: the Personnel page unlock (the Admin's password again) and the pictures of a 2-file import
+    # (each picture is at most PERSONNEL_PHOTO_MAX_BYTES; a .zip bundle counts toward the upload limits above).
+    personnel_unlock_minutes: int = Field(default=15, ge=1, le=120)
+    personnel_import_max_pictures: int = Field(default=20_000, ge=1, le=200_000)
 
     @field_validator(
         "super_admin_recovery_username",

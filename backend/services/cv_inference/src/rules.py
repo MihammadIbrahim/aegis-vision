@@ -5,7 +5,9 @@
   are tracked but never sent: human detection does not create alerts, decision D-013);
 * per-label confidence thresholds;
 * confirmation: a label must pass its threshold on ``min_consecutive_frames`` sampled frames in a
-  row before an event fires (one noisy frame is not an alert);
+  row before an event fires (one noisy frame is not an alert). A detection that repeats an earlier model
+  inference (same ``observation``, e.g. the fight classifier's cached clip result) keeps the episode alive but
+  does not count again: fights need ``min_consecutive_frames`` distinct clip inferences;
 * throttling: while the same situation continues, at most one event per ``cooldown_seconds`` of
   video time, so the backend keeps the alert's "last detected" time current without a request per
   frame;
@@ -23,6 +25,7 @@ An "episode" is a run of positive frames for one camera and alert type. It ends 
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
@@ -58,6 +61,7 @@ class RuleStats:
     below_threshold: int = 0
     unconfirmed_episodes: int = 0  # ended before reaching min_consecutive_frames
     suppressed_by_cooldown: int = 0
+    repeated_observations: int = 0  # frames repeating an inference already counted (fight clip results)
     events: int = 0
 
 
@@ -71,14 +75,27 @@ class _Episode:
     best_confidence: float = 0.0
     best_label: str = ""
     best_track: int | None = None
+    last_observation: int | None = None
 
 
 class EventRules:
-    def __init__(self, config: RuleConfig, *, model_name: str) -> None:
+    def __init__(
+        self, config: RuleConfig, *, model_name: str, model_versions: Mapping[str, str] | None = None
+    ) -> None:
         self._config = config
         self._model = model_name
+        # Decision D-032: label → "<name>-<version>" of the model that produces it (sent with each event).
+        self._versions = dict(model_versions or {})
         self._episodes: dict[tuple[UUID, AlertType], _Episode] = {}
         self.stats = RuleStats()
+
+    @property
+    def config(self) -> RuleConfig:
+        return self._config
+
+    def reconfigure(self, config: RuleConfig) -> None:
+        """New thresholds / cooldown (the camera's settings changed); running episodes continue."""
+        self._config = config
 
     def process(self, frame: Frame, tracks: list[Track]) -> list[DetectionEvent]:
         """Feed one sampled frame's tracked detections; returns the events to send now."""
@@ -103,7 +120,12 @@ class EventRules:
             key = (frame.camera_id, alert_type)
             episode = self._episodes.get(key) or _Episode(start_index=frame.index)
             self._episodes[key] = episode
-            episode.streak += 1
+            observation = track.detection.observation
+            if observation is None or observation != episode.last_observation:
+                episode.streak += 1
+            else:
+                self.stats.repeated_observations += 1
+            episode.last_observation = observation
             episode.missing = 0
             if track.detection.confidence >= episode.best_confidence:
                 episode.best_confidence = track.detection.confidence
@@ -118,7 +140,7 @@ class EventRules:
             if not due:
                 self.stats.suppressed_by_cooldown += 1
                 continue
-            events.append(self._event(frame, alert_type, episode))
+            events.append(self._event(frame, alert_type, episode, track))
             episode.emitted += 1
             episode.last_emitted_at = frame.timestamp
             episode.best_confidence = 0.0  # the next event reports the best confidence since this one
@@ -135,10 +157,12 @@ class EventRules:
         self.stats.events += len(events)
         return events
 
-    def _event(self, frame: Frame, alert_type: AlertType, episode: _Episode) -> DetectionEvent:
+    def _event(self, frame: Frame, alert_type: AlertType, episode: _Episode, track: Track) -> DetectionEvent:
         # Same video, camera, type, episode and event number → same ID, on every run and every retry.
         material = f"{frame.source_id}|{frame.camera_id}|{alert_type.value}|{episode.start_index}|{episode.emitted}"
         digest = hashlib.sha256(material.encode()).hexdigest()[:32]
+        shape = getattr(frame.image, "shape", None)
+        height, width = (int(shape[0]), int(shape[1])) if shape is not None and len(shape) >= 2 else (None, None)
         return DetectionEvent(
             detection_id=f"{self._model}-{digest}"[:128],
             camera_id=frame.camera_id,
@@ -148,4 +172,9 @@ class EventRules:
             label=episode.best_label,
             frame_index=frame.index,
             track_id=episode.best_track,
+            box=track.detection.box,
+            raw_label=track.detection.label,
+            frame_width=width,
+            frame_height=height,
+            model_version=self._versions.get(track.detection.label),
         )

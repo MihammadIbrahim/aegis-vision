@@ -10,6 +10,8 @@
 * Camera modules (one camera, bulk, or with the camera's details): Admins and Supervisors, never beyond the campus.
   Supervisors neither see nor change modules hidden from them (403 AI_MODULE_HIDDEN_FROM_SUPERVISOR); their changes
   keep the hidden modules exactly as they were.
+* An UNASSIGNED camera (decision D-029) runs no AI module: switching one on for it is refused (409
+  CAMERA_NOT_ASSIGNED), in bulk too. Unassign and Reassign switch every module off (Camera Management).
 * Every change is audited (AI_SETTINGS_UPDATED / CAMERA_AI_SETTINGS_UPDATED / CAMERA_AI_BULK_UPDATED, category
   AI_SETTINGS).
 """
@@ -131,6 +133,13 @@ def _hidden(modules: list[AiModule]) -> PermissionDenied:
     return PermissionDenied(
         f"Not available to Supervisors on this campus: {_names(modules)}.", code="AI_MODULE_HIDDEN_FROM_SUPERVISOR"
     )
+
+
+def _ensure_assigned(cameras: list[CameraAiState], turning_on: bool) -> None:
+    if turning_on and any(not c.assigned for c in cameras):
+        raise Conflict(
+            "An unassigned camera runs no AI feature. Assign it to a location first.", code="CAMERA_NOT_ASSIGNED"
+        )
 
 
 def parse_modules(raw: Mapping[str, bool]) -> dict[str, bool]:
@@ -272,6 +281,7 @@ class AiConfiguration:
             raise NotFound("Camera not found.")
         levels = await self._levels(actor)
         after = self._checked(actor, levels, camera.configured, modules)
+        _ensure_assigned([camera], bool(after.without(camera.configured).enabled()))
         await self._confirm(current_password)
         await self._repo.save_camera(actor, camera_id, after)
         await self._record_camera(actor, camera, camera_id, camera.camera_name, camera.configured, after)
@@ -320,7 +330,9 @@ class AiConfiguration:
             # Only what this request switches on is checked against the levels above; switches already on stay.
             check = wanted if mode == "SET" else wanted.without(before)
             self._checked(actor, levels, before, check)
-            plans.append((camera, wanted.keeping(before, visible)))
+            after = wanted.keeping(before, visible)
+            _ensure_assigned([camera], bool(after.without(before).enabled()))
+            plans.append((camera, after))
         await self._confirm(current_password)
         for camera, after in plans:
             await self._repo.save_camera(actor, camera.camera_id, after)
@@ -383,6 +395,23 @@ class AiConfiguration:
                 camera_id,
                 {"camera": camera_name, "changed": modules.changes_from(before), "with_camera_details": True},
             )
+
+    async def switch_off_camera(self, actor: User, camera_id: UUID, camera_name: str) -> list[str]:
+        """Every AI module off for a camera that is unassigned or reassigned (decision D-029), hidden ones included,
+        in the caller's transaction (no commit). Returns the modules that were on; writes nothing when none was."""
+        current = {c.camera_id: c for c in await self._repo.cameras(actor)}.get(camera_id)
+        if current is None or not current.configured.enabled():
+            return []
+        before = current.configured
+        await self._repo.save_camera(actor, camera_id, NONE)
+        await self._audit.record(
+            actor,
+            "CAMERA_AI_SETTINGS_UPDATED",
+            "CAMERA",
+            camera_id,
+            {"camera": camera_name, "changed": NONE.changes_from(before), "with_camera_assignment": True},
+        )
+        return [m.value for m in before.enabled()]
 
     async def camera_modules(self, actor: User) -> dict[UUID, tuple[list[str], list[str]]]:
         """Per camera of the caller's campus: (selected, effective) module keys the caller may see. Empty for

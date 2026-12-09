@@ -1,7 +1,10 @@
 """Cross-camera person re-identification (requirements 4 C, 14.2) on top of the person tracker.
 
 * ``PersonReIdOnnxEmbedder`` (``Embedder``): a crop of a tracked person → a 512-D L2-normalised vector,
-  from the OSNet / ResNet50-IBN model trained in ``ml_training`` (ONNX + manifest).
+  from the OSNet / ResNet50-IBN model trained in ``ml_training`` (ONNX + manifest). The crop is resized like in
+  training (``resize_interpolation``: area averaging when shrinking, bilinear when growing). A manifest with
+  ``embedding_tta: hflip_mean`` has the mirror-image averaging inside the graph, exactly as the bands were
+  calibrated, so nothing is flipped here.
 * ``CropQualityFilter``: only crops that are large, upright, sharp and confidently detected are
   embedded; tiny or blurred crops produce unreliable vectors.
 * ``ReIdMatcher``: queries the campus gallery within a time window, **excluding the same camera**
@@ -75,6 +78,12 @@ def crop(image: np.ndarray, box: BoundingBox, *, margin: float = 0.0) -> np.ndar
     return image[y1:y2, x1:x2]
 
 
+def resize_interpolation(src_w: int, src_h: int, dst_w: int, dst_h: int) -> int:
+    """The Re-ID crop resize rule shared with training (``ml_training/data_utils/reid_datasets.py``): area averaging
+    when the crop shrinks, bilinear when it grows."""
+    return cv2.INTER_AREA if dst_w * dst_h < src_w * src_h else cv2.INTER_LINEAR
+
+
 class PersonReIdOnnxEmbedder:
     def __init__(self, manifest_path: Path | str, *, device: Device = "cpu", verify_checksum: bool = True, adapter: ModelAdapter | None = None) -> None:
         if adapter is None:
@@ -91,12 +100,17 @@ class PersonReIdOnnxEmbedder:
         self._size = (spec.width, spec.height)
         self._mean = np.asarray(spec.mean, np.float32)
         self._std = np.asarray(spec.std, np.float32)
+        self.embedding_tta = self.manifest.embedding_tta  # "hflip_mean": done inside the graph
         self.likely_threshold = float(self.manifest.thresholds.get("likely_match", 0.75))
         self.uncertain_threshold = float(self.manifest.thresholds.get("uncertain", 0.55))
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
         spec = self.manifest.input
-        resized = cv2.resize(image, self._size, interpolation=cv2.INTER_LINEAR)
+        h, w = image.shape[:2]
+        if (w, h) == self._size:
+            resized = image
+        else:
+            resized = cv2.resize(image, self._size, interpolation=resize_interpolation(w, h, *self._size))
         rgb = resized[:, :, ::-1] if spec.color_order == "RGB" else resized
         array = (rgb.astype(np.float32) * spec.scale - self._mean) / self._std
         return np.ascontiguousarray(array.transpose(2, 0, 1)[None])
@@ -282,7 +296,7 @@ class ReIdTrackObserver:
         if self.allowed is not None and not self.allowed():
             return
         for track in tracks:
-            if not track.confirmed or track.detection.label not in self.person_labels:
+            if not track.confirmed or track.track_id is None or track.detection.label not in self.person_labels:
                 continue
             key = (frame.camera_id, track.track_id)
             if key not in self._first_seen:

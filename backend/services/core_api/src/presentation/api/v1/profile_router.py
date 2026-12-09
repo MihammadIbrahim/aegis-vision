@@ -32,6 +32,7 @@ from src.application.use_cases.supervisor_profile_use_cases import (
 from src.config.settings import Settings
 from src.domain.entities.user import User
 from src.infrastructure.database.connection import bind_actor
+from src.infrastructure.database.repositories.audit_log_repository import SqlOrganizationAuditLog
 from src.infrastructure.database.repositories.supervisor_profile_repository import SqlAdminProfileRepository
 from src.infrastructure.database.unit_of_work import SqlTransaction
 from src.infrastructure.security.password import Argon2PasswordHasher
@@ -157,7 +158,13 @@ async def verify_changes(
     session: SessionDep,
 ) -> AdminProfileChangedResponse:
     repository = SqlAdminProfileRepository(session)
-    signed_out = await VerifyProfileChange(repository, request.app.state.otp_codec, SqlTransaction(session)).execute(
+    signed_out = await VerifyProfileChange(
+        repository,
+        request.app.state.otp_codec,
+        SqlTransaction(session),
+        actor=admin,
+        audit=SqlOrganizationAuditLog(session),
+    ).execute(
         change_id, body.otp, body.new_email_otp
     )
     await bind_actor(session, admin.id)  # the commit ended the Row-Level Security binding

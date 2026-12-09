@@ -32,6 +32,8 @@ export interface RecordingSegment {
   id: string;
   camera_id: string;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   started_at: string;
   ended_at: string;
   duration_seconds: number;
@@ -129,6 +131,8 @@ export interface EvidenceItem {
   alert_id: string | null;
   camera_id: string | null;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   covers_from: string;
   covers_to: string;
   media_type: string;
@@ -173,4 +177,10 @@ export interface EvidenceQuery {
   floor_id?: string;
   area_id?: string;
   incident_id?: string;
+}
+
+/** POST /evidence/promote-alert (D-032). ``created`` is false when the alert was already in the vault. */
+export interface PromoteResult {
+  created: boolean;
+  evidence: EvidenceItem;
 }

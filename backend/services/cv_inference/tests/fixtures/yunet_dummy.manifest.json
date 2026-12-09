@@ -1,0 +1,68 @@
+{
+  "manifest_version": 1,
+  "version": "test",
+  "framework": "onnx test graph",
+  "file": "yunet_dummy.onnx",
+  "sha256": "dd5e5a98278c85d3b76f5b9d8fcf9c17fcb6776630ddfd21fcf75ff6cdb728ef",
+  "size_bytes": 2377,
+  "dataset": {
+    "note": "none: synthetic test graph"
+  },
+  "training": {
+    "commit": null,
+    "finished_at": null
+  },
+  "metrics": {},
+  "export": {
+    "opset": 17,
+    "dynamic_batch": true,
+    "simplified": false,
+    "parity_max_abs_diff": 0.0,
+    "parity_tolerance": 0.0001,
+    "parity_passed": true,
+    "exported_at": "2026-11-14T00:00:00+00:00",
+    "exporter": "tests/fixtures/make_dummy_models.py"
+  },
+  "license": "test fixture, not a model",
+  "name": "yunet-dummy",
+  "task": "face_detection",
+  "architecture": "test graph (YuNet 2023mar layout)",
+  "input": {
+    "name": "input",
+    "shape": [
+      1,
+      3,
+      32,
+      32
+    ],
+    "layout": "NCHW",
+    "color_order": "BGR",
+    "scale": 1.0,
+    "mean": [
+      0,
+      0,
+      0
+    ],
+    "std": [
+      1,
+      1,
+      1
+    ]
+  },
+  "output": {
+    "name": "cls_8",
+    "shape": [
+      1,
+      16,
+      1
+    ],
+    "format": "yunet-v2"
+  },
+  "class_labels": [
+    "face"
+  ],
+  "thresholds": {
+    "score": 0.8,
+    "nms_iou": 0.3
+  }
+}

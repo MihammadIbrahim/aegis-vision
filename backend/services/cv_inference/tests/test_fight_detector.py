@@ -4,6 +4,7 @@ frame pipeline, producing confirmed FIGHT_VIOLENCE events through the unchanged 
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -13,7 +14,14 @@ import pytest
 
 from src.config import PipelineSettings
 from src.detectors.base_detector import DetectorError
-from src.detectors.fight_detector import VIOLENCE_LABEL, FrameRingBuffer, TemporalDetectorAdapter, ViolenceOnnxClassifier
+from src.detectors.fight_detector import (
+    VIOLENCE_LABEL,
+    FrameRingBuffer,
+    TemporalDetectorAdapter,
+    ViolenceOnnxClassifier,
+    letterbox_square,
+    resample,
+)
 from src.pipeline import Pipeline
 from src.rules import EventRules
 from src.schemas import AlertType, Frame
@@ -31,17 +39,46 @@ def frames(camera, count: int, *, red: int, start: int = 0, size: tuple[int, int
     return [Frame(camera_id=camera, source_id="v", index=start + i, timestamp=START + timedelta(seconds=(start + i) / 5), image=image) for i in range(count)]
 
 
-def test_ring_buffer_is_per_camera_and_bounded() -> None:
-    buffer = FrameRingBuffer(4)
+def test_ring_buffer_is_per_camera_and_keeps_the_clip_span() -> None:
+    buffer = FrameRingBuffer(4, span_seconds=0.6)
     a, b = uuid4(), uuid4()
-    for frame in frames(a, 6, red=0) + frames(b, 2, red=0):
-        buffer.push(frame)
-    assert buffer.full(a) and not buffer.full(b)
-    assert [f.index for f in buffer.frames(a)] == [2, 3, 4, 5] and buffer.pushed(a) == 6
+    for frame in frames(a, 10, red=0) + frames(b, 2, red=0):  # 5 fps
+        buffer.push(frame.camera_id, frame.timestamp, np.array([frame.index]))
+    kept = buffer.items(a)
+    assert [int(item[0]) for _, item in kept] == [6, 7, 8, 9] and buffer.pushed(a) == 10
+    assert (kept[-1][0] - kept[0][0]).total_seconds() >= 0.6
     buffer.reset(a)
-    assert not buffer.full(a) and buffer.pushed(a) == 0 and len(buffer.frames(b)) == 2
+    assert buffer.items(a) == [] and buffer.pushed(a) == 0 and len(buffer.items(b)) == 2
     with pytest.raises(ValueError):
         FrameRingBuffer(1)
+
+
+def test_clips_are_resampled_by_timestamp_to_the_training_frame_rate() -> None:
+    # 10 fps samples, a 5 fps model: every second frame, ending at the newest.
+    assert resample([i / 10 for i in range(10)], 4, 5.0) == [3, 5, 7, 9]
+    # Not yet covering the clip's 0.6 s: no clip.
+    assert resample([0.0, 0.1, 0.2, 0.3], 4, 5.0) is None
+    # Exactly the training rate: the last clip_len frames.
+    assert resample([i / 5 for i in range(6)], 4, 5.0) == [2, 3, 4, 5]
+    # Slower than the model: nearest frames, repeated where needed (a warning is logged at start-up).
+    assert resample([0.0, 0.4, 0.8, 1.2], 4, 5.0) == [1, 2, 2, 3]
+
+
+def test_letterbox_mode_fits_the_whole_frame_centred_on_the_mean_colour(tmp_path: Path) -> None:
+    # (byte-for-byte parity with the training loader: ml_training/tests/test_serving_parity.py)
+    manifest = json.loads(FIGHT.read_text())
+    manifest["input"]["resize_mode"] = "letterbox"
+    manifest["input"]["mean"] = [0.43216, 0.394666, 0.37645]
+    (tmp_path / "fight.manifest.json").write_text(json.dumps(manifest))
+    (tmp_path / "fight_dummy.onnx").write_bytes((FIXTURES / "fight_dummy.onnx").read_bytes())
+    classifier = ViolenceOnnxClassifier(tmp_path / "fight.manifest.json")
+    image = np.zeros((40, 80, 3), np.uint8)
+    image[:, :, 2] = 255  # red, BGR
+    square = classifier.prepare(image)
+    assert square.shape == (32, 32, 3)
+    assert square[0, 0].tolist() == [110, 101, 96]  # the Kinetics mean colour (RGB): normalises to 0
+    assert square[16, 16].tolist() == [255, 0, 0] and square[8, 0].tolist() == [255, 0, 0]  # whole width kept
+    assert letterbox_square(image, 32, (1, 2, 3)).shape == (32, 32, 3)
 
 
 def test_classifier_preprocesses_like_training_and_scores_the_dummy_model() -> None:

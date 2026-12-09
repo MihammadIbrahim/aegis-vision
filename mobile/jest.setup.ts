@@ -68,7 +68,44 @@ jest.mock("expo-notifications", () => ({
   AndroidAudioUsage: { ALARM: 4 },
   AndroidAudioContentType: { SONIFICATION: 4 },
   AndroidNotificationPriority: { MAX: "max" },
+  registerTaskAsync: jest.fn(async () => null),
 }));
+
+// Notifee: the looping alarm notification. Records what is displayed and cancelled.
+jest.mock("@notifee/react-native", () => {
+  const displayed = new Map<string, Record<string, unknown>>();
+  const api = {
+    displayNotification: jest.fn(async (n: { id: string }) => {
+      displayed.set(n.id, n);
+      return n.id;
+    }),
+    cancelNotification: jest.fn(async (id: string) => void displayed.delete(id)),
+    cancelDisplayedNotifications: jest.fn(async (ids: string[]) => ids.forEach((id) => displayed.delete(id))),
+    getDisplayedNotifications: jest.fn(async () =>
+      [...displayed.values()].map((n) => ({ id: n.id, notification: n })),
+    ),
+    onBackgroundEvent: jest.fn(),
+    onForegroundEvent: jest.fn(() => () => undefined),
+  };
+  return {
+    __esModule: true,
+    default: api,
+    __displayed: displayed,
+    AndroidCategory: { ALARM: "alarm" },
+    AndroidImportance: { HIGH: 4 },
+    AndroidVisibility: { PUBLIC: 1 },
+    EventType: { DISMISSED: 0, PRESS: 1, ACTION_PRESS: 2, DELIVERED: 3 },
+  };
+});
+
+jest.mock("expo-task-manager", () => {
+  const tasks = new Map<string, unknown>();
+  return {
+    defineTask: jest.fn((name: string, executor: unknown) => void tasks.set(name, executor)),
+    isTaskDefined: jest.fn((name: string) => tasks.has(name)),
+    __tasks: tasks,
+  };
+});
 
 jest.mock("expo-device", () => ({ isDevice: true }));
 

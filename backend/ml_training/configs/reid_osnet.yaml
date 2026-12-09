@@ -1,15 +1,18 @@
-# Cross-camera person Re-ID — OSNet-x1.0 + BNNeck, CE (label smoothing) + batch-hard triplet + centre loss.
+# Cross-camera person Re-ID — ResNet50-IBN-a (ImageNet) + BNNeck, CE (label smoothing) + batch-hard triplet + centre loss,
+# trained on Market-1501 + MSMT17 (MSMT17 is skipped with a warning when it is not downloaded).
+# Training refuses to start when pretrained weights are asked for but unavailable (models/reid_models.check_pretrained).
+# The ONNX export averages each crop with its mirror inside the graph, exactly as the bands were calibrated (flip_tta).
 task: person_reid
-name: reid_osnet_x1_0_market
+name: reid_r50ibn_market_msmt
 project: experiments/runs
 seed: 42
 deterministic: false
 
 model:
-  backbone: osnet_x1_0        # osnet_x1_0 | osnet_x0_5 | resnet50_ibn_a
+  backbone: resnet50_ibn_a    # resnet50_ibn_a (default) | osnet_x1_0 | osnet_x0_5
   embed_dim: 512
-  pretrained: true            # ResNet50-IBN: ImageNet weights via torchvision. OSNet: give pretrained_path
-  pretrained_path: null       # e.g. weights/osnet_x1_0_imagenet.pth (torchreid's ImageNet weights)
+  pretrained: true            # ResNet50-IBN: torchvision ImageNet weights (downloaded once). OSNet: needs pretrained_path
+  pretrained_path: null       # OSNet only: e.g. weights/osnet_x1_0_imagenet.pth (torchreid's ImageNet weights)
   height: 256
   width: 128
 
@@ -17,7 +20,8 @@ data:
   root: datasets/raw/Market-1501
   layout: market1501          # market1501 | msmt17 | cuhk03
   holdout_identity_fraction: 0.1    # training identities used as the validation query/gallery
-  extra_train: []             # e.g. [{root: datasets/raw/MSMT17, layout: msmt17}] to train on both
+  extra_train:                # more training identities (ids and cameras kept distinct); optional: skip if missing
+    - {root: datasets/raw/MSMT17, layout: msmt17, optional: true}
 
 sampler:
   p: 16                       # identities per batch
@@ -46,7 +50,7 @@ train:
   patience_evals: 4
 
 eval:
-  flip_tta: true
+  flip_tta: true              # calibration AND the exported ONNX graph use the image + mirror average
   batch_size: 128
   likely_precision: 0.95      # LIKELY_MATCH band: cosine threshold reaching this precision on val pairs
   uncertain_precision: 0.5    # UNCERTAIN band lower edge

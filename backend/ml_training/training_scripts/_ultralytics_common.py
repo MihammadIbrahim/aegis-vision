@@ -54,6 +54,16 @@ def load_detector(model_name: str):  # type: ignore[no-untyped-def]
     return RTDETR(model_name) if name.startswith("rtdetr") else YOLO(model_name)
 
 
+def data_yaml_of(config: dict[str, Any]) -> Path:
+    """The dataset file: ``data`` when the config names one, else ``<dataset_root>/data.yaml`` (what ``prepare``
+    writes). One of the two keys must be present."""
+    if config.get("data"):
+        return Path(str(config["data"])).resolve()
+    if config.get("dataset_root"):
+        return (Path(str(config["dataset_root"])) / "data.yaml").resolve()
+    raise ValueError("the config needs 'dataset_root' (written by prepare) or 'data' (a data.yaml path)")
+
+
 def train_detector(config: dict[str, Any], *, config_path: Path | None = None) -> dict[str, Any]:
     """Runs ``model.train`` with the config, then evaluates on val (threshold choice) and test.
     Returns a summary dict (also written to ``<run_dir>/summary.json``)."""
@@ -61,7 +71,7 @@ def train_detector(config: dict[str, Any], *, config_path: Path | None = None) -
 
     seed = int(config.get("seed", 42))
     seed_everything(seed, deterministic=bool(config.get("deterministic", True)))
-    data_yaml = Path(config["data"]).resolve()
+    data_yaml = data_yaml_of(config)
     if not data_yaml.is_file():
         raise FileNotFoundError(f"dataset file {data_yaml} not found; convert the dataset first (see README)")
     model = load_detector(config["model"])
@@ -105,7 +115,13 @@ def train_detector(config: dict[str, Any], *, config_path: Path | None = None) -
     nms_iou = float(eval_cfg.get("nms_iou", 0.6))
     val_report = evaluate_weights(best, data_yaml, split="val", score_threshold=None, nms_iou=nms_iou, device=config.get("device", 0))
     chosen = float(val_report["chosen_threshold"]) if eval_cfg.get("score_threshold", "auto") == "auto" else float(eval_cfg["score_threshold"])
-    test_report = evaluate_weights(best, data_yaml, split="test", score_threshold=chosen, nms_iou=nms_iou, device=config.get("device", 0))
+    # Per-class operating points chosen on val travel to test (and, through summary.json, into the manifest).
+    class_thresholds = {name: float(entry["threshold"]) for name, entry in (val_report.get("per_class_best_threshold") or {}).items()}
+    if eval_cfg.get("score_threshold", "auto") != "auto":
+        class_thresholds = {}
+    test_report = evaluate_weights(
+        best, data_yaml, split="test", score_threshold=chosen, nms_iou=nms_iou, device=config.get("device", 0), class_thresholds=class_thresholds
+    )
     summary = {
         "task": config.get("task", "weapon_detection"),
         "model": config["model"],
@@ -114,6 +130,7 @@ def train_detector(config: dict[str, Any], *, config_path: Path | None = None) -
         "data": str(data_yaml),
         "epochs_trained": int(getattr(results, "epoch", train_args["epochs"]) or train_args["epochs"]),
         "chosen_score_threshold": chosen,
+        "class_thresholds": class_thresholds,
         "nms_iou": nms_iou,
         "val": val_report,
         "test": test_report,

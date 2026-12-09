@@ -89,6 +89,9 @@ class Detection:
     label: str
     confidence: float
     box: BoundingBox
+    # The model inference this detection came from, when one result is reported on several frames (the fight
+    # classifier repeats its latest clip result until the next clip): the rules count each observation once.
+    observation: int | None = None
 
     def __post_init__(self) -> None:
         if not self.label or not self.label.strip():
@@ -103,7 +106,7 @@ class Track:
     camera's tracker state; it is not a real-world identity (requirements 4 B), and the same number
     never links people across cameras. Cross-camera matching is Re-ID's job (not built yet)."""
 
-    track_id: int
+    track_id: int | None  # None: an untracked detection (weapons, fights go straight to the rules)
     detection: Detection
     hits: int  # frames this track was matched in
     first_frame_index: int
@@ -136,3 +139,10 @@ class DetectionEvent:
     label: str
     frame_index: int
     track_id: int | None = None
+    # Decision D-032: what the detector saw in THIS frame (the one the snapshot shows), for offline review.
+    box: BoundingBox | None = None  # pixels of the frame below
+    raw_label: str | None = None  # the model's own label of that box (e.g. "knife")
+    frame_width: int | None = None
+    frame_height: int | None = None
+    model_version: str | None = None  # "<name>-<version>" of the manifest that produced the label
+    snapshot_ref: str | None = None  # "<camera>/snapshots/<file>.jpg" in the live tier, set by SnapshotCapturer

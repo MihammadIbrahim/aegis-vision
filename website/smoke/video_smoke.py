@@ -42,6 +42,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
 from operations_smoke import Org
+from camera_flow import register
 from personnel_smoke import PASSWORD, Api, check, results
 
 
@@ -104,7 +105,7 @@ def main() -> int:
     sup = a.sign_in(sup_email)
 
     def camera(token: str, name: str, kind: str, url: str | None) -> dict:
-        s, created = api.call("POST", "/cameras", {"display_name": name, "connection_type": kind, "stream_url": url, "location": None}, token)
+        s, created = register(api, token, name, kind, url)  # D-029: into the inventory, unassigned
         assert s == 201, (s, created)
         return created
 

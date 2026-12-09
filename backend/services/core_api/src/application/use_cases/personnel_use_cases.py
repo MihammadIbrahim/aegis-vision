@@ -1,11 +1,13 @@
-"""Organization Personnel Management (decision D-016).
+"""Organization Personnel Management (decisions D-016 and D-030).
 
-* **Organization Admins** register, edit, deactivate and reactivate personnel of their own campus,
-  manage the photo, categories and custom fields, and view each person's history.
-* **Supervisors** search the directory and view basic details only. They cannot see the photo:
-  a photo is shown to Supervisors only inside an authorized identity or incident review, which
-  does not exist yet.
-* **Guards** and the Platform Super Admin have no access.
+* **Organization Admins** register, edit, deactivate, reactivate and remove personnel (members) of their own
+  campus, manage the photo, categories and custom fields, and view each person's history. Since D-030 the
+  Personnel routes are Admin-only and need the page unlock (the Admin's password) as well.
+* **Supervisors, Guards** and the Platform Super Admin have no access to these routes (403). Supervisors keep the
+  basic personnel columns that restricted-area access checks show (``area_access_use_cases``).
+* **Member IDs (D-030):** every ACTIVE member has the campus's next sequential Member ID, and the Picture ID equals
+  it. Registration takes the next number; deactivation and removal release a number and every later member moves
+  down by one, in the same transaction, under the campus's number lock.
 
 Each check is made here, again by the router dependencies, and again by the database (Row-Level
 Security and the functions of migration 0017). Another campus's record answers 404, exactly like
@@ -30,9 +32,11 @@ from src.domain.entities.personnel import (
     CreatedVia,
     CustomField,
     FieldType,
+    MemberSummary,
     Personnel,
     PersonnelCategory,
     PersonnelFilter,
+    PersonnelStatus,
     PersonnelSummary,
     PersonnelValues,
     generate_personnel_code,
@@ -52,15 +56,14 @@ from src.domain.repositories.i_personnel_repo import (
     NewPersonnel,
 )
 from src.domain.repositories.i_unit_of_work import ITransaction
-from src.domain.services.permission_policy import (
-    ensure_personnel_manager,
-    ensure_personnel_viewer,
-)
+from src.domain.services.permission_policy import ensure_personnel_manager
 from src.domain.services.personnel_rules import FieldIssue, PersonnelRules, Severity
 from src.domain.value_objects.enums import UserRole
 
 _PHOTO_TYPES = {b"\xff\xd8\xff": ("image/jpeg", "jpg"), b"\x89PNG\r\n\x1a\n": ("image/png", "png")}
 DEACTIVATED_GRANT_REASON = "Personnel record deactivated."
+REMOVED_GRANT_REASON = "Member removed."
+REMOVED_REASON = "Removed from the members by an Organization Admin."
 
 
 def missing() -> NotFound:
@@ -101,15 +104,14 @@ class ViewPersonnel:
         self._storage = storage
 
     async def directory(self, actor: User, where: PersonnelFilter) -> tuple[list[PersonnelSummary], int]:
-        ensure_personnel_viewer(actor)
+        ensure_personnel_manager(actor)
         return await self._personnel.directory(where)
 
-    async def summary(self, actor: User, personnel_id: UUID) -> PersonnelSummary:
-        ensure_personnel_viewer(actor)
-        found = await self._personnel.summary(personnel_id)
-        if found is None:
-            raise missing()
-        return found
+    async def members(self, actor: User) -> MemberSummary:
+        """How many members the campus has, the last Member ID used and the next one (D-030)."""
+        ensure_personnel_manager(actor)
+        total, last = await self._personnel.member_counts()
+        return MemberSummary(total, last, (last or 0) + 1)
 
     async def details(self, actor: User, personnel_id: UUID) -> Personnel:
         """The full record: Admins only."""
@@ -189,10 +191,17 @@ class _PersonnelWriter:
 
 
 class RegisterPersonnel(_PersonnelWriter):
+    """Manual add: the member gets the campus's next Member ID (and the same Picture ID); no ID is typed."""
+
     async def execute(self, actor: User, data: PersonnelInput) -> tuple[Personnel, list[FieldIssue]]:
         ensure_personnel_manager(actor)
         values, location, warnings = await self._clean(data)
-        person = NewPersonnel(uuid4(), generate_personnel_code(), values, location, CreatedVia.MANUAL.value)
+        await self._personnel.lock_member_numbers()
+        _, last = await self._personnel.member_counts()
+        number = (last or 0) + 1
+        person = NewPersonnel(
+            uuid4(), generate_personnel_code(), values, location, CreatedVia.MANUAL.value, member_number=number
+        )
         await self._personnel.add(person, actor.id)
         filled = [
             f.key for f in CANONICAL_FIELDS if f.key not in ("category", "assigned_location") and getattr(values, f.key)
@@ -208,6 +217,7 @@ class RegisterPersonnel(_PersonnelWriter):
                 "fields": filled,
                 "custom_fields": sorted(values.custom_attributes),
                 "has_location": location is not None,
+                "member_number": number,
             },
         )
         created = await self._read_back(person.id)
@@ -233,7 +243,10 @@ class UpdatePersonnel(_PersonnelWriter):
 
 class ChangePersonnelStatus:
     """Deactivation keeps the record (history, alerts and audit stay valid) and revokes the
-    person's active restricted-area permissions. Reactivation does not restore them."""
+    person's active restricted-area permissions. Reactivation does not restore them.
+
+    Member IDs (D-030): deactivation releases the person's Member ID and every later member moves down by one;
+    reactivation gives the next free Member ID."""
 
     def __init__(
         self,
@@ -249,14 +262,17 @@ class ChangePersonnelStatus:
 
     async def deactivate(self, actor: User, personnel_id: UUID, reason: str | None) -> Personnel:
         ensure_personnel_manager(actor)
-        if await self._personnel.get(personnel_id) is None:
-            raise missing()
         note = (reason or "").strip() or None
         if note is not None and len(note) > 500:
             raise ValidationFailed("The reason must be at most 500 characters.", code="INVALID_REASON")
+        await self._personnel.lock_member_numbers()
+        before = await self._personnel.get(personnel_id)
+        if before is None:
+            raise missing()
         if not await self._personnel.set_status(personnel_id, False, actor.id, note):
             raise Conflict("This person is already inactive.", code="PERSONNEL_ALREADY_INACTIVE")
         revoked = await self._access.revoke_all_for([personnel_id], DEACTIVATED_GRANT_REASON, actor.id)
+        shifted = await self._personnel.renumber_members()
         await self._audit.record(
             actor,
             "PERSONNEL_DEACTIVATED",
@@ -264,6 +280,7 @@ class ChangePersonnelStatus:
             personnel_id,
             {"reason_given": note is not None, "access_revoked": revoked},
         )
+        await record_renumbering(self._audit, actor, personnel_id, before.member_number, shifted)
         person = await self._personnel.get(personnel_id)
         await self._transaction.commit()
         assert person is not None
@@ -271,15 +288,86 @@ class ChangePersonnelStatus:
 
     async def reactivate(self, actor: User, personnel_id: UUID) -> Personnel:
         ensure_personnel_manager(actor)
+        await self._personnel.lock_member_numbers()
         if await self._personnel.get(personnel_id) is None:
             raise missing()
         if not await self._personnel.set_status(personnel_id, True, actor.id, None):
             raise Conflict("This person is already active.", code="PERSONNEL_ALREADY_ACTIVE")
-        await self._audit.record(actor, "PERSONNEL_REACTIVATED", "PERSONNEL", personnel_id, {})
         person = await self._personnel.get(personnel_id)
+        assert person is not None
+        await self._audit.record(
+            actor, "PERSONNEL_REACTIVATED", "PERSONNEL", personnel_id, {"member_number": person.member_number}
+        )
         await self._transaction.commit()
         assert person is not None
         return person
+
+
+async def record_renumbering(
+    audit: IOrganizationAuditLog, actor: User, personnel_id: UUID, released: int | None, shifted: int
+) -> None:
+    """The re-index after a Member ID was released (numbers only, never names)."""
+    if released is None or shifted == 0:
+        return
+    await audit.record(
+        actor,
+        "PERSONNEL_MEMBERS_RENUMBERED",
+        "PERSONNEL",
+        personnel_id,
+        {"released_member_number": released, "members_shifted": shifted},
+    )
+
+
+class RemovePersonnel:
+    """Removes a member (D-030): the record leaves the enrolled ACTIVE members (cameras treat the person as UNKNOWN
+    from now on), the restricted-area permissions are revoked, the photo is deleted, the Member ID is released and
+    every later member moves down by one with the Picture ID — all in one transaction. The record itself stays as
+    INACTIVE history under its unchanged internal ID, so audit records and alerts keep pointing at it."""
+
+    def __init__(
+        self,
+        personnel: IPersonnelRepository,
+        access: IAreaAccessRepository,
+        storage: ICampusMediaStorage,
+        audit: IOrganizationAuditLog,
+        transaction: ITransaction,
+    ) -> None:
+        self._personnel = personnel
+        self._access = access
+        self._storage = storage
+        self._audit = audit
+        self._transaction = transaction
+
+    async def execute(self, actor: User, personnel_id: UUID) -> MemberSummary:
+        ensure_personnel_manager(actor)
+        await self._personnel.lock_member_numbers()
+        person = await self._personnel.get(personnel_id)
+        if person is None:
+            raise missing()
+        if person.status is not PersonnelStatus.ACTIVE:
+            raise Conflict("This person is not an active member.", code="PERSONNEL_ALREADY_INACTIVE")
+        await self._personnel.set_status(personnel_id, False, actor.id, REMOVED_REASON)
+        if person.photo_path:
+            await self._personnel.set_photo(personnel_id, None, None, actor.id)
+        revoked = await self._access.revoke_all_for([personnel_id], REMOVED_GRANT_REASON, actor.id)
+        shifted = await self._personnel.renumber_members()
+        await self._audit.record(
+            actor,
+            "PERSONNEL_REMOVED",
+            "PERSONNEL",
+            personnel_id,
+            {
+                "member_number": person.member_number,
+                "photo_removed": bool(person.photo_path),
+                "access_revoked": revoked,
+            },
+        )
+        await record_renumbering(self._audit, actor, personnel_id, person.member_number, shifted)
+        total, last = await self._personnel.member_counts()
+        await self._transaction.commit()
+        if person.photo_path:
+            self._storage.remove_file(person.organization_id, person.campus_id, person.photo_path)
+        return MemberSummary(total, last, (last or 0) + 1)
 
 
 class ManagePersonnelPhoto:
@@ -410,7 +498,7 @@ class ManagePersonnelConfiguration:
         self._transaction = transaction
 
     async def categories(self, actor: User) -> list[PersonnelCategory]:
-        ensure_personnel_viewer(actor)
+        ensure_personnel_manager(actor)
         return await self._personnel.categories()
 
     async def _category(self, category_id: UUID) -> PersonnelCategory:

@@ -6,6 +6,9 @@ GET  /staff                          list: ?role=GUARD|SUPERVISOR (Supervisors: 
 GET  /staff/{id}                     one Guard (Admins, Supervisors) or Supervisor (Admins)
 PUT  /staff/guards/{id}              Guard full name, username, phone number (+ own current password)
 PUT  /staff/guards/{id}/password     set a Guard's password (+ own current password); earlier Guard sessions end
+PUT  /staff/supervisors/{id}         Admins: Supervisor full name, username, phone number (+ own current password)
+PUT  /staff/supervisors/{id}/password  Admins: set a Supervisor's password (+ own current password); earlier
+                                     Supervisor sessions end
 POST /staff/{id}/deactivate          Admins: status LEFT (+ own current password)
 POST /staff/{id}/reactivate          Admins: status ACTIVE (+ own current password)
 
@@ -21,9 +24,11 @@ from fastapi import APIRouter, Query, Request, status
 
 from src.application.dtos.staff_dto import (
     SetGuardPasswordRequest,
+    SetSupervisorPasswordRequest,
     StaffMemberResponse,
     StaffStatusRequest,
     UpdateGuardRequest,
+    UpdateSupervisorRequest,
 )
 from src.application.use_cases.staff_use_cases import (
     ChangeStaffStatus,
@@ -31,7 +36,9 @@ from src.application.use_cases.staff_use_cases import (
     ListStaff,
     PasswordPolicy,
     SetGuardPassword,
+    SetSupervisorPassword,
     UpdateGuardDetails,
+    UpdateSupervisorDetails,
 )
 from src.domain.entities.staff import GuardCategory
 from src.domain.entities.user import User
@@ -105,6 +112,34 @@ async def set_guard_password(
     user_id: UUID, body: SetGuardPasswordRequest, request: Request, actor: StaffManagerDep, session: SessionDep
 ) -> None:
     await SetGuardPassword(*_deps(actor, session, request)).execute(
+        actor, user_id, new_password=body.new_password, current_password=body.current_password
+    )
+
+
+@router.put("/supervisors/{user_id}", response_model=StaffMemberResponse)
+async def update_supervisor(
+    user_id: UUID, body: UpdateSupervisorRequest, request: Request, actor: OrganizationAdminDep, session: SessionDep
+) -> StaffMemberResponse:
+    updated = await UpdateSupervisorDetails(*_deps(actor, session, request)).execute(
+        actor,
+        user_id,
+        full_name=body.full_name,
+        username=body.username,
+        phone=body.phone_number,
+        current_password=body.current_password,
+    )
+    return StaffMemberResponse.of(updated)
+
+
+@router.put("/supervisors/{user_id}/password", status_code=status.HTTP_204_NO_CONTENT)
+async def set_supervisor_password(
+    user_id: UUID,
+    body: SetSupervisorPasswordRequest,
+    request: Request,
+    actor: OrganizationAdminDep,
+    session: SessionDep,
+) -> None:
+    await SetSupervisorPassword(*_deps(actor, session, request)).execute(
         actor, user_id, new_password=body.new_password, current_password=body.current_password
     )
 

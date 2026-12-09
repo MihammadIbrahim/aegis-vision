@@ -2,6 +2,7 @@
 ``bind_actor`` was called, except ``ingest``, which the detection intake calls without a user."""
 
 import json
+from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -18,6 +19,7 @@ from src.domain.entities.alert import (
     AlertRecipient,
     AlertStatus,
     AlertType,
+    AlertVerdict,
 )
 from src.domain.entities.location import LocationLevel, LocationTarget
 from src.domain.exceptions.domain_errors import Conflict
@@ -34,10 +36,16 @@ _COLUMNS = """a.id, a.organization_id, a.campus_id, a.camera_id, a.camera_name, 
     a.confidence, a.detected_at, a.last_detected_at, a.detection_count, a.building_id, a.building_name,
     a.building_kind, a.floor_id, a.floor_name, a.area_id, a.area_name, a.closed_at, a.close_note,
     a.created_at, a.updated_at, a.handled_by, a.handled_by_name, a.handled_at,
-    a.snapshot_ref IS NOT NULL AS has_snapshot,
+    a.snapshot_ref IS NOT NULL AS has_snapshot, app_camera_code_at(a.camera_id, a.created_at) AS camera_code,
     (SELECT count(*) FROM alert_recipients r WHERE r.alert_id = a.id) AS recipient_count,
     (SELECT count(*) FROM alert_recipients r WHERE r.alert_id = a.id AND r.state <> 'NOTIFIED') AS acknowledged_count,
-    (SELECT count(*) FROM alert_recipients r WHERE r.alert_id = a.id AND r.state = 'RESPONDING') AS responding_count"""
+    (SELECT count(*) FROM alert_recipients r WHERE r.alert_id = a.id AND r.state = 'RESPONDING') AS responding_count,
+    a.model_version, a.detection_bbox, a.detection_raw_label, a.verdict, a.snapshot_expired, a.snapshot_expires_at,
+    a.ml_feedback_retained_until,
+    (SELECT e.id FROM evidence_items e WHERE e.alert_id = a.id AND e.kind = 'SNAPSHOT'
+      ORDER BY e.promoted_from_alert DESC, e.saved_at LIMIT 1) AS vault_snapshot_id,
+    (SELECT e.id FROM evidence_items e WHERE e.alert_id = a.id AND e.kind = 'CLIP'
+      ORDER BY e.promoted_from_alert DESC, e.saved_at LIMIT 1) AS vault_clip_id"""
 
 
 def _like(value: str) -> str:
@@ -78,6 +86,16 @@ def _alert(row: Any, recipients: list[AlertRecipient] | None = None) -> Alert:
         acknowledged_count=int(row.acknowledged_count),
         responding_count=int(row.responding_count),
         has_snapshot=bool(row.has_snapshot),
+        camera_code=row.camera_code,
+        model_version=row.model_version,
+        detection_bbox=row.detection_bbox,
+        detection_raw_label=row.detection_raw_label,
+        verdict=None if row.verdict is None else AlertVerdict(row.verdict),
+        snapshot_expired=bool(row.snapshot_expired),
+        snapshot_expires_at=row.snapshot_expires_at,
+        ml_feedback_retained_until=row.ml_feedback_retained_until,
+        vault_snapshot_id=row.vault_snapshot_id,
+        vault_clip_id=row.vault_clip_id,
     )
 
 
@@ -109,6 +127,31 @@ class SqlAlertRepository:
             )
         ).one()
         return row.alert_id, row.outcome
+
+    async def record_detection_details(self, alert_id: UUID, detection: Detection, *, staging_seconds: int) -> None:
+        """The created alert's detector metadata and snapshot staging deadline (decision D-032)."""
+        statement = text(
+            "SELECT app_alert_detection_details(:alert, :model_version, CAST(:bbox AS jsonb), :raw_label, :staging)"
+        ).bindparams(bindparam("alert", type_=Uuid))
+        await self._session.execute(
+            statement,
+            {
+                "alert": alert_id,
+                "model_version": detection.model_version,
+                "bbox": None if detection.bbox is None else json.dumps(detection.bbox),
+                "raw_label": detection.raw_label,
+                "staging": staging_seconds,
+            },
+        )
+
+    async def staging(self, since: datetime, limit: int) -> list[Alert]:
+        """The campus's alerts detected since ``since`` (RLS: staff of the campus), newest first (D-032)."""
+        rows = await self._session.execute(
+            text(f"SELECT {_COLUMNS} FROM alerts a WHERE a.detected_at >= :since ORDER BY a.detected_at DESC "
+                 "LIMIT :limit"),
+            {"since": since, "limit": limit},
+        )
+        return [_alert(r) for r in rows]
 
     async def list_alerts(self, where: AlertFilter) -> list[Alert]:
         clauses: list[str] = ["true"]
@@ -199,11 +242,33 @@ class SqlAlertRepository:
         ).one()
         return row.outcome, row.status
 
-    async def close(self, alert_id: UUID, status: AlertStatus, actor_id: UUID, note: str | None) -> None:
+    async def close(
+        self,
+        alert_id: UUID,
+        status: AlertStatus,
+        actor_id: UUID,
+        note: str | None,
+        verdict: AlertVerdict | None = None,
+        ml_feedback_days: int = 0,
+    ) -> None:
+        # Decision D-032: a CONFIRMED_THREAT / FALSE_ALARM verdict keeps a snapshot that is still on disk for
+        # offline review; any other verdict (or none) leaves the 24-hour staging deadline as it is.
+        retain = verdict is not None and verdict.keeps_ml_feedback and ml_feedback_days > 0
         await self._run(
             "UPDATE alerts SET status = :status, closed_by = :actor, closed_at = now(), close_note = :note, "
+            "verdict = :verdict, ml_feedback_retained_until = CASE "
+            "WHEN :retain AND snapshot_ref IS NOT NULL AND NOT snapshot_expired "
+            "THEN now() + make_interval(days => :days) END, "
             "updated_at = now() WHERE id = :id",
-            {"id": alert_id, "status": status.value, "actor": actor_id, "note": note},
+            {
+                "id": alert_id,
+                "status": status.value,
+                "actor": actor_id,
+                "note": note,
+                "verdict": None if verdict is None else verdict.value,
+                "retain": retain,
+                "days": ml_feedback_days,
+            },
         )
 
     async def set_status(self, alert_id: UUID, status: AlertStatus) -> None:
@@ -421,6 +486,21 @@ class SqlAlertOperations:
             "WHERE id = :id"
         ).bindparams(bindparam("id", type_=Uuid), bindparam("user_id", type_=Uuid))
         await self._session.execute(statement, {"id": alert_id, "user_id": user_id, "name": name})
+
+    async def snapshots_due(self, default_seconds: int, limit: int) -> list[Any]:
+        """Locks the detector snapshots past their staging deadline (and past any ML-review hold) for erasing;
+        runs without a signed-in user (decision D-032)."""
+        statement = text(
+            "SELECT alert_id, organization_id, campus_id, snapshot_ref FROM app_alert_snapshots_due(:seconds, :limit)"
+        )
+        return list(await self._session.execute(statement, {"seconds": default_seconds, "limit": limit}))
+
+    async def expire_snapshots(self, alert_ids: list[UUID]) -> int:
+        """Marks the snapshots erased; never deletes an alert row."""
+        if not alert_ids:
+            return 0
+        statement = text("SELECT app_alert_snapshots_expire(CAST(:ids AS uuid[]))")
+        return int((await self._session.execute(statement, {"ids": [str(i) for i in alert_ids]})).scalar_one())
 
     async def escalate_overdue(self, limit: int = 100) -> int:
         """Alerts no Guard acknowledged in time; runs without a signed-in user."""

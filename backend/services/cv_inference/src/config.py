@@ -5,12 +5,18 @@ Nothing operational is hard-coded in the pipeline itself.
     CV_DETECTION_INGEST_TOKEN        the same secret as Core API's DETECTION_INGEST_TOKEN
     CV_SAMPLE_FPS                    frames analysed per second of video (default 5, CPU-friendly)
     CV_CLASS_MAP                     JSON {"model label": "WEAPON" | "FIGHT_VIOLENCE" | "RESTRICTED_AREA"}
-    CV_CLASS_THRESHOLDS              JSON {"model label": 0.0–1.0}; CV_DEFAULT_THRESHOLD for the rest
+    CV_CLASS_THRESHOLDS              JSON {"model label": 0.0–1.0}, over the models' calibrated thresholds (weapon
+                                     score_<label>, fight violence_probability); CV_DEFAULT_THRESHOLD (or the
+                                     camera's confidence threshold from the Core API) for uncalibrated labels
     CV_MIN_CONSECUTIVE_FRAMES        sampled frames in a row before an event (default 3)
     CV_COOLDOWN_SECONDS              at most one event per this many seconds per camera and type (10)
     CV_BACKEND_DEDUP_SECONDS         Core API's ALERT_DEDUP_SECONDS (60); the cooldown must be shorter
-    CV_HUMAN_MODEL_SPEC              metadata file of the person model (weights/yolox_tiny.model.json)
-    CV_HUMAN_SCORE_THRESHOLD         person score threshold (0.35); CV_HUMAN_NMS_IOU (0.45)
+    CV_HUMAN_MODEL_SPEC              metadata file of the YOLOX-Tiny person model (weights/yolox_tiny.model.json): the
+                                     default, and the fallback when CV_HUMAN_MANIFEST cannot be loaded
+    CV_HUMAN_MANIFEST                optional: a fine-tuned YOLO11 person model (ONNX + manifest from ml_training,
+                                     e.g. weights/human-yolo11n.manifest.json); its calibrated threshold is used
+    CV_HUMAN_SCORE_THRESHOLD         override of the person threshold (default: YOLOX 0.35, YOLO11 the manifest's);
+                                     CV_HUMAN_NMS_IOU (default: YOLOX 0.45, YOLO11 the manifest's nms_iou)
     CV_DEVICE                        cpu (default) | cuda | tensorrt | auto (TensorRT → CUDA → CPU); a missing provider is an error
     CV_TRACKER                       auto (ByteTrack for real models, IoU for the synthetic one) | iou | bytetrack
 
@@ -22,6 +28,11 @@ Module switches (``--detector auto`` builds the pipeline from them):
                                      CV_REID_LIKELY_THRESHOLD / CV_REID_UNCERTAIN_THRESHOLD override the manifest's calibrated bands,
                                      CV_REID_OBSERVATIONS_PATH: JSONL file for the observations when CV_REID_SINK=file)
     CV_REID_SINK                     file (default) | core_api: send Re-ID observations to POST /internal/reid/observations
+    CV_ENABLE_FACE_RECOGNITION       Known / Unknown recognition of campus members (D-030; needs human tracking and
+                                     CV_SERVICE_TOKEN): CV_FACE_MANIFEST (embedding model), CV_FACE_DETECTOR_MANIFEST
+                                     (YuNet face detector), CV_FACE_MATCH_THRESHOLD (overrides the manifest's "match"),
+                                     CV_FACE_MATCH_MARGIN, CV_FACE_EVERY_N_FRAMES, CV_FACE_MIN_PIXELS (smallest usable
+                                     face, default 40), CV_FACE_DETECTOR_SCORE (overrides the detector's "score")
     CV_SERVICE_TOKEN                 the Core API's INTERNAL_SERVICE_TOKEN: AI configuration, worker status, Re-ID intake,
                                      camera scope for --storage-root (decision D-024)
     CV_AI_CONFIG_POLL_SECONDS        how often the camera's effective AI modules are re-read (default 30)
@@ -53,6 +64,9 @@ class PipelineSettings(BaseSettings):
 
     sample_fps: float = Field(default=5.0, gt=0, le=60)
     max_decode_failures: int = Field(default=5, ge=0)
+    # Decision D-032: the alert's detector snapshot (one JPEG per emitted event, written only with --storage-root).
+    snapshot_jpeg_quality: int = Field(default=80, ge=30, le=95)
+    snapshot_max_side: int = Field(default=1280, ge=160, le=4096)
 
     class_map: dict[str, AlertType] = Field(
         default_factory=lambda: {
@@ -62,6 +76,8 @@ class PipelineSettings(BaseSettings):
             "rifle": AlertType.WEAPON,
             "knife": AlertType.WEAPON,
             "fight_violence": AlertType.FIGHT_VIOLENCE,
+            # Emitted only by Known / Unknown recognition: an UNKNOWN person in a restricted area (D-030).
+            "restricted_area": AlertType.RESTRICTED_AREA,
         }
     )
     class_thresholds: dict[str, float] = Field(default_factory=dict)
@@ -80,8 +96,9 @@ class PipelineSettings(BaseSettings):
     bytetrack_max_lost_frames: int = Field(default=30, ge=0)  # sampled frames (6 s at 5 fps)
 
     human_model_spec: Path = Path("weights/yolox_tiny.model.json")
-    human_score_threshold: float = Field(default=0.35, gt=0, lt=1)
-    human_nms_iou: float = Field(default=0.45, gt=0, le=1)
+    human_manifest: Path | None = None
+    human_score_threshold: float | None = Field(default=None, gt=0, lt=1)
+    human_nms_iou: float | None = Field(default=None, gt=0, le=1)
     device: Literal["cpu", "cuda", "tensorrt", "auto"] = "cpu"
 
     # Module switches and the trained models (ONNX + manifest, from ml_training/export)
@@ -96,7 +113,7 @@ class PipelineSettings(BaseSettings):
     fight_infer_every: int = Field(default=4, ge=1, le=64)
     fight_min_report_probability: float = Field(default=0.05, ge=0, le=1)
     enable_reid: bool = False
-    reid_manifest: Path = Path("weights/reid-osnet-x1-0.manifest.json")
+    reid_manifest: Path = Path("weights/reid-r50ibn.manifest.json")
     reid_window_seconds: float = Field(default=600.0, gt=0)
     reid_every_n_frames: int = Field(default=5, ge=1, le=100)
     reid_top_k: int = Field(default=5, ge=1, le=50)
@@ -108,6 +125,15 @@ class PipelineSettings(BaseSettings):
     service_token: SecretStr = SecretStr("")  # CV_SERVICE_TOKEN = the Core API's INTERNAL_SERVICE_TOKEN
     ai_config_poll_seconds: float = Field(default=30.0, ge=1, le=3600)
     reid_sink: Literal["file", "core_api"] = "file"
+    # Decision D-030: Known / Unknown recognition of the campus's enrolled members.
+    enable_face_recognition: bool = False
+    face_manifest: Path = Path("weights/face-embedding.manifest.json")
+    face_match_threshold: float | None = Field(default=None, ge=-1, le=1)
+    face_match_margin: float = Field(default=0.05, ge=0, le=1)
+    face_every_n_frames: int = Field(default=5, ge=1, le=100)
+    face_detector_manifest: Path = Path("weights/face-detection-yunet.manifest.json")
+    face_detector_score: float | None = Field(default=None, gt=0, lt=1)
+    face_min_pixels: int = Field(default=40, ge=16, le=512)
 
     @model_validator(mode="after")
     def _cooldown_fits_backend_window(self) -> PipelineSettings:
@@ -124,6 +150,12 @@ class PipelineSettings(BaseSettings):
             raise ValueError("CV_ENABLE_REID needs CV_ENABLE_HUMAN_TRACKING: Re-ID embeds tracked persons.")
         if self.reid_likely_threshold is not None and self.reid_uncertain_threshold is not None and self.reid_uncertain_threshold > self.reid_likely_threshold:
             raise ValueError("CV_REID_UNCERTAIN_THRESHOLD must not exceed CV_REID_LIKELY_THRESHOLD.")
+        return self
+
+    @model_validator(mode="after")
+    def _recognition_needs_tracking(self) -> PipelineSettings:
+        if self.enable_face_recognition and not self.enable_human_tracking:
+            raise ValueError("CV_ENABLE_FACE_RECOGNITION needs CV_ENABLE_HUMAN_TRACKING: faces come from person boxes.")
         return self
 
     @classmethod
@@ -153,12 +185,16 @@ class PipelineSettings(BaseSettings):
             names.append("fight_detection")
         if self.enable_reid:
             names.append("reid")
+        if self.enable_face_recognition:
+            names.append("face_recognition")
         return names
 
-    def rule_config(self) -> RuleConfig:
+    def rule_config(self, calibrated: dict[str, float] | None = None) -> RuleConfig:
+        """``calibrated``: the loaded models' thresholds (manifests); explicit ``CV_CLASS_THRESHOLDS`` win over them,
+        ``CV_DEFAULT_THRESHOLD`` (or the camera's confidence threshold) applies to the other labels."""
         return RuleConfig(
             class_map=dict(self.class_map),
-            thresholds=dict(self.class_thresholds),
+            thresholds={**(calibrated or {}), **self.class_thresholds},
             default_threshold=self.default_threshold,
             min_consecutive_frames=self.min_consecutive_frames,
             cooldown_seconds=self.cooldown_seconds,

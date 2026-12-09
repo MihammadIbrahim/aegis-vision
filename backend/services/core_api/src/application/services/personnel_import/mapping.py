@@ -7,6 +7,8 @@ is never dropped silently. Each column is mapped to one target:
 
 * a canonical field key (``full_name``, ``external_id``, ...);
 * ``assigned_building`` / ``assigned_floor`` / ``assigned_area`` (location names);
+* ``member_number``: the sheet's ``id`` column, the Member ID each row gets (decision D-030; optional, but needed
+  to match the pictures of a 2-file import);
 * ``custom:<key>`` for an active custom field of the campus;
 * ``IGNORE``: the Admin has looked at the column and chosen not to import it.
 """
@@ -26,6 +28,8 @@ LOCATION_TARGETS = {
     "assigned_floor": "Assigned Floor",
     "assigned_area": "Assigned Area",
 }
+MEMBER_TARGET = "member_number"
+MEMBER_LABEL = "Member ID"
 REQUIRED_TARGETS = ("full_name", "category")
 FUZZY_THRESHOLD = 0.82
 
@@ -64,8 +68,8 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
         "role",
         "person category",
     ),
+    MEMBER_TARGET: ("id", "member id", "member number", "member no", "picture id", "member"),
     "external_id": (
-        "id",
         "institutional id",
         "external id",
         "student id",
@@ -87,7 +91,6 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
         "badge id",
         "card number",
         "id number",
-        "member id",
     ),
     "email": ("email", "email address", "e mail", "mail", "official email", "work email"),
     "phone": (
@@ -163,6 +166,7 @@ def available_targets(custom_fields: Sequence[CustomField]) -> dict[str, str]:
     """target → label, for the mapping dropdowns."""
     targets = {f.key: f.label for f in CANONICAL_FIELDS if f.key != "assigned_location"}
     targets.update(LOCATION_TARGETS)
+    targets[MEMBER_TARGET] = MEMBER_LABEL
     targets.update({f"custom:{f.key}": f.label for f in custom_fields if f.is_active})
     return targets
 

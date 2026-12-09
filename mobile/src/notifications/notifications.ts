@@ -2,8 +2,9 @@
  * Local and push notifications (decision D-025).
  *
  * * Android channel ``security-alarm``: maximum importance, the bundled siren, a long vibration, Do Not Disturb bypass
- *   where the system allows it, visible on the lock screen, alarm audio usage. The server's FCM pushes name this
- *   channel. A channel's sound cannot change after creation, so the ID is versioned in the code if it ever must.
+ *   where the system allows it, visible on the lock screen, alarm audio usage. The looping alarm notification
+ *   (`alarmNotifications.ts`, posted for the server's data-only alarm pushes) and other pushes use this channel. A
+ *   channel's sound cannot change after creation, so the ID is versioned in the code if it ever must.
  * * The device push token (FCM on Android, APNs on iOS) is registered with POST /guard/device-tokens and removed at
  *   sign-out. Remote push needs a development build with Firebase configured; Expo Go cannot receive it.
  */
@@ -14,7 +15,6 @@ import {
   AndroidAudioContentType,
   AndroidAudioUsage,
   AndroidImportance,
-  AndroidNotificationPriority,
   AndroidNotificationVisibility,
 } from "expo-notifications";
 import { Platform } from "react-native";
@@ -68,20 +68,6 @@ export async function requestNotificationPermission(): Promise<boolean> {
     ios: { allowAlert: true, allowSound: true, allowBadge: false, allowCriticalAlerts: true },
   });
   return asked.granted;
-}
-
-/** A loud local notification for an alert that arrived while the app was in the background. */
-export async function notifyAlarmInBackground(alertId: string, title: string, body: string): Promise<void> {
-  await Notifications.scheduleNotificationAsync({
-    content: {
-      title,
-      body,
-      sound: ALARM_SOUND,
-      priority: AndroidNotificationPriority.MAX,
-      data: { kind: "ALERT_ALARM", alert_id: alertId },
-    },
-    trigger: Platform.OS === "android" ? { channelId: ALARM_CHANNEL_ID } : null,
-  });
 }
 
 export type PushRegistration =

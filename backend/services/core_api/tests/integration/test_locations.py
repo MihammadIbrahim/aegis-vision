@@ -15,6 +15,7 @@ from sqlalchemy.exc import DBAPIError
 
 from tests.conftest import DatabaseUrls, run_as
 from tests.fakes import FakeEmailSender
+from tests.integration.camera_flow import place_camera, unplace_camera
 from tests.integration.test_organization_admin_login import register_admin
 from tests.integration.test_ownership_and_deletion import (
     OTHER_PASSWORD,
@@ -309,12 +310,10 @@ async def test_another_campus_cannot_reach_these_locations(
         await call(registration_client, a, "PUT", f"/camera-links/{camera_b}", {"building_id": block})
     ).status_code == 404
     assert (
-        await call(
-            registration_client,
-            a,
-            "PUT",
-            f"/camera-links/{camera_of(owner_query, ucp['campus_a'])}",
-            {"building_id": b_block},
+        await registration_client.post(
+            f"/api/v1/cameras/{camera_of(owner_query, ucp['campus_a'])}/assign",
+            json={"location": {"building_id": b_block}, "camera_code": "BB-ALL-GEN-001"},
+            headers=headers(a),
         )
     ).status_code == 404
     assert one(owner_query, "SELECT name FROM floors WHERE id = %(f)s", f=ground) == "Ground"
@@ -369,13 +368,7 @@ async def test_a_location_in_use_cannot_be_removed(
     ground = await floor(registration_client, a, block, "Ground")
     lobby = await area(registration_client, a, block, "Lobby", floor_id=ground)
     camera = camera_of(owner_query, ucp["campus_a"])
-    await ok(
-        registration_client,
-        sa,
-        "PUT",
-        f"/camera-links/{camera}",
-        {"building_id": block, "floor_id": ground, "area_id": lobby},
-    )
+    await place_camera(registration_client, sa, camera, {"building_id": block, "floor_id": ground, "area_id": lobby})
     await ok(
         registration_client,
         sa,
@@ -396,7 +389,7 @@ async def test_a_location_in_use_cannot_be_removed(
     assert count(owner_query, "SELECT 1 FROM cameras WHERE id = %(c)s AND area_id = %(a)s", c=camera, a=lobby) == 1
 
     # Once nothing points at it, it can go, from the bottom up. Nothing else is deleted with it.
-    await ok(registration_client, sa, "DELETE", f"/camera-links/{camera}")
+    await unplace_camera(registration_client, sa, camera)
     await ok(registration_client, sa, "DELETE", f"/guard-assignments/{ucp['ga']['display_id']}")
     await ok(registration_client, sa, "DELETE", f"/areas/{lobby}")
     await ok(registration_client, sa, "DELETE", f"/floors/{ground}")
@@ -412,7 +405,7 @@ async def test_the_database_blocks_deleting_a_location_in_use(
     a = ucp["a"]
     block = await building(registration_client, a, "Depot")
     camera = camera_of(owner_query, ucp["campus_a"])
-    await ok(registration_client, a, "PUT", f"/camera-links/{camera}", {"building_id": block})
+    await place_camera(registration_client, a, camera, {"building_id": block})
     with pytest.raises(DBAPIError, match="fk_cameras_building"):
         await run_as(app_role_engine, a["id"], f"DELETE FROM buildings WHERE id = '{block}'")
     assert count(owner_query, "SELECT 1 FROM buildings WHERE id = %(b)s", b=block) == 1
@@ -489,9 +482,11 @@ async def test_cameras_are_linked_to_one_place(
     perimeter = await building(registration_client, a, "South Fence", "OUTDOOR_PERIMETER")
     gate = await area(registration_client, a, perimeter, "South Gate", boundary_direction="SOUTH")
     camera = camera_of(owner_query, ucp["campus_a"])
-    linked = await ok(
-        registration_client, sa, "PUT", f"/camera-links/{camera}", {"building_id": perimeter, "area_id": gate}
-    )
+    # D-029: set with Generate ID → Assign on the Cameras page; the Locations page lists it with its Camera ID.
+    refused = await call(registration_client, sa, "PUT", f"/camera-links/{camera}", {"building_id": perimeter})
+    assert refused.status_code == 409 and refused.json()["code"] == "CAMERA_ASSIGNMENT_WORKFLOW_REQUIRED"
+    linked = await place_camera(registration_client, sa, camera, {"building_id": perimeter, "area_id": gate})
+    assert linked["camera_code"] == "SF-OUT-SG-001"
     assert linked["location"] | {} == {
         "level": "AREA",
         "building_id": perimeter,
@@ -506,11 +501,15 @@ async def test_cameras_are_linked_to_one_place(
         one(owner_query, "SELECT num_nonnulls(building_id, floor_id, area_id) FROM cameras WHERE id = %(c)s", c=camera)
         == 1
     )
-    assert [c["camera_id"] for c in await ok(registration_client, a, "GET", "/camera-links")] == [str(camera)]
+    assert [(c["camera_id"], c["camera_code"]) for c in await ok(registration_client, a, "GET", "/camera-links")] == [
+        (str(camera), "SF-OUT-SG-001")
+    ]
     assert (await ok(registration_client, a, "GET", f"/buildings/{perimeter}/linked"))["cameras"][0][
         "display_name"
     ] == "Gate"
-    await ok(registration_client, a, "DELETE", f"/camera-links/{camera}")
+    cleared = await call(registration_client, a, "DELETE", f"/camera-links/{camera}")
+    assert cleared.status_code == 409 and cleared.json()["code"] == "CAMERA_ASSIGNMENT_WORKFLOW_REQUIRED"
+    await unplace_camera(registration_client, a, camera)
     assert await ok(registration_client, a, "GET", "/camera-links") == []
     assert (
         await call(registration_client, a, "PUT", f"/camera-links/{uuid4()}", {"building_id": perimeter})
@@ -535,7 +534,7 @@ async def _furnish(
         {"building_id": block, "floor_id": ground, "area_id": lobby},
     )
     camera = camera_of(owner_query, ucp[f"campus_{who}"])
-    await ok(client, admin, "PUT", f"/camera-links/{camera}", {"building_id": block, "floor_id": ground})
+    await place_camera(client, admin, camera, {"building_id": block, "floor_id": ground})
     return {"building": block, "floor": ground, "area": lobby}
 
 

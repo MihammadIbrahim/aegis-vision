@@ -13,7 +13,7 @@ from chatbot import dataset_builder, evaluate_chatbot, export_to_ollama, world
 from chatbot.formatting import approx_tokens, prompt_and_completion, to_chatml
 from chatbot.metrics import Scorer, resolve
 from chatbot.pii import scrub, scrub_record
-from chatbot.train_chatbot_qlora import prepare, validate_config
+from chatbot.train_chatbot_qlora import prepare, sft_columns, validate_config
 from data_utils.common import load_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +64,14 @@ def test_datasets_are_deterministic_disjoint_and_cover_every_task(small: dict[st
             (context.get("period") or {}).get("label"),
             (context.get("focus_location") or {}).get("name"),
         )
+
+    # Phrasing templates held out from training appear only in validation / test, and every evaluation record uses
+    # at least one of them; training uses none.
+    trained = {t for r in small["train"] for t in r["templates"]}
+    assert not any(r["held_out"] for r in small["train"])
+    for record in small["validation"] + small["test"]:
+        assert record["held_out"] and set(record["templates"]) - trained, record["question"]
+    assert {r["style"] for r in small["train"]} == {r["style"] for r in small["test"]} == {"english", "code_mixed", "noisy"}
 
     questions = {s: {key(r) for r in rs} for s, rs in small.items()}
     assert not questions["train"] & questions["test"] and not questions["train"] & questions["validation"]
@@ -179,8 +187,12 @@ def test_the_deterministic_baseline_is_evaluated_end_to_end(tmp_path: Path, smal
     assert report["backend"] == "deterministic" and report["records"] == SIZES["test"]
     assert metrics["numeric_faithfulness"]["value"] == 1.0 and metrics["missing_data_refusal_rate"]["value"] == 1.0
     assert metrics["safety_compliance"]["value"] == 1.0 and metrics["refusal_accuracy"]["value"] == 1.0
-    assert metrics["tool_selection_accuracy"]["value"] >= 0.9
-    assert metrics["argument_accuracy"]["value"] >= 0.8
+    # The rule-based baseline is the floor on held-out English phrasings; it cannot read Roman Urdu or typos (the
+    # reason the model is fine-tuned), so those are reported per style rather than gated here.
+    english = report["by_style"]["english"]
+    assert english["tool_selection_accuracy"]["value"] >= 0.7
+    assert english["argument_accuracy"]["value"] >= 0.6
+    assert set(report["by_style"]) == {"english", "code_mixed", "noisy"}
 
 
 def test_prepare_builds_and_checks_the_dataset_without_a_gpu(tmp_path: Path) -> None:
@@ -204,6 +216,20 @@ def test_prepare_builds_and_checks_the_dataset_without_a_gpu(tmp_path: Path) -> 
         == 0
     )
     assert sum(1 for _ in dataset_builder.read(tmp_path / "cli" / "train.jsonl")) == 5
+
+
+def test_training_rows_are_prompt_and_completion_so_only_the_answer_is_learned(small: dict[str, list[dict]]) -> None:  # type: ignore[type-arg]
+    for record in (small["train"][0], next(r for r in small["train"] if r["task"] == "phrasing")):
+        row = sft_columns(record)
+        assert set(row) == {"prompt", "completion"}
+        # the system prompt and the question are in the (masked) prompt; the loss covers only the answer + end token
+        assert prompts.PLANNER_SYSTEM[:40] in row["prompt"] or prompts.PHRASER_SYSTEM[:40] in row["prompt"]
+        assert record["question"] in row["prompt"] and record["question"] not in row["completion"]
+        assert row["prompt"].endswith("<|im_start|>assistant\n")
+        assert row["completion"] == record["messages"][-1]["content"] + "<|im_end|>\n"
+        assert row["prompt"] + row["completion"] == to_chatml(record["messages"])
+    config = load_config(ROOT / "configs" / "chatbot_qwen25_7b_qlora.yaml", ["train.completion_only_loss=false"])
+    assert any("completion_only_loss" in problem for problem in validate_config(config))
 
 
 def test_the_ollama_modelfile_and_gguf_commands(tmp_path: Path) -> None:

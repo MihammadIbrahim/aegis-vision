@@ -1,6 +1,6 @@
-import { ImageUp, Pencil, RotateCcw, Trash2, UserX } from "lucide-react";
+import { ImageUp, Pencil, RotateCcw, Trash2, UserMinus, UserX } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { useAuth } from "../../../auth/AuthContext";
 import { canManagePersonnel } from "../../../auth/permissions";
@@ -34,9 +34,14 @@ const ACTIONS: Record<string, string> = {
   PERSONNEL_PHOTO_REMOVED: "Photo removed",
   PERSONNEL_IMPORT_CONFIRMED: "Created by an Excel/CSV import",
   PERSONNEL_IMPORT_ROLLED_BACK: "Import rolled back",
+  PERSONNEL_REMOVED: "Removed from the members",
+  PERSONNEL_MEMBERS_RENUMBERED: "Member IDs renumbered",
 };
 
 function historyDetails(h: AuditEntry): string {
+  if (typeof h.details.released_member_number === "number")
+    return `Member ID ${h.details.released_member_number} released; ${h.details.members_shifted} later member(s) moved down by one`;
+  if (h.action === "PERSONNEL_REMOVED" && typeof h.details.member_number === "number") return `Was Member ID ${h.details.member_number}`;
   if (Array.isArray(h.details.changed_fields)) return `Changed: ${(h.details.changed_fields as string[]).join(", ")}`;
   if (typeof h.details.imported_count === "number") return `${h.details.imported_count} records`;
   return "";
@@ -47,6 +52,7 @@ export function PersonnelDetailPage() {
   const { session } = useAuth();
   const admin = canManagePersonnel(session?.role);
   const toast = useToast();
+  const navigate = useNavigate();
   const { confirm, dialog } = useConfirm();
   const [person, setPerson] = useState<PersonnelDetail | PersonnelBasic | null>(null);
   const [grants, setGrants] = useState<Grant[]>([]);
@@ -92,7 +98,8 @@ export function PersonnelDetailPage() {
   async function deactivate(name: string) {
     const answer = await confirm({
       title: `Deactivate ${name}?`,
-      message: "The record is kept for history, and all of this person's restricted-area access is revoked.",
+      message:
+        "The record is kept for history, all of this person's restricted-area access is revoked, and the Member ID is released: every later member moves down by one.",
       confirmLabel: "Deactivate",
       tone: "danger",
       reason: { label: "Reason", maxLength: 500 },
@@ -103,10 +110,38 @@ export function PersonnelDetailPage() {
   async function reactivate(name: string) {
     const answer = await confirm({
       title: `Reactivate ${name}?`,
-      message: "Earlier restricted-area access is not restored; grant it again if needed.",
+      message: "The person gets the next free Member ID. Earlier restricted-area access is not restored; grant it again if needed.",
       confirmLabel: "Reactivate",
     });
     if (answer.confirmed) await run(() => personnel.reactivate(id), "Person reactivated.");
+  }
+
+  async function remove(name: string, memberId: string | null | undefined) {
+    const answer = await confirm({
+      title: `Remove ${name} from the members?`,
+      message: (
+        <>
+          <p>
+            {memberId ? `Member ID ${memberId} is released and every later member moves down by one, with the same Picture ID. ` : ""}
+            The photo is deleted, restricted-area access is revoked, and cameras treat this person as UNKNOWN from now on.
+          </p>
+          <p className="muted small">The record itself stays in the history (inactive) so earlier alerts and audit records still point to it.</p>
+        </>
+      ),
+      confirmLabel: "Remove member",
+      tone: "danger",
+    });
+    if (!answer.confirmed) return;
+    setBusy(true);
+    try {
+      const counter = await personnel.remove(id);
+      toast("success", `${name} was removed. ${counter.total_members} member(s) remain.`);
+      navigate("/personnel");
+    } catch (e) {
+      toast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function removePhoto() {
@@ -135,9 +170,14 @@ export function PersonnelDetailPage() {
                 Edit
               </Link>
               {detail.status === "ACTIVE" ? (
-                <Button variant="danger" icon={UserX} loading={busy} onClick={() => void deactivate(person.full_name)}>
-                  Deactivate
-                </Button>
+                <>
+                  <Button variant="danger" icon={UserX} loading={busy} onClick={() => void deactivate(person.full_name)}>
+                    Deactivate
+                  </Button>
+                  <Button variant="danger" icon={UserMinus} loading={busy} onClick={() => void remove(person.full_name, detail.member_id)}>
+                    Remove member
+                  </Button>
+                </>
               ) : (
                 <Button icon={RotateCcw} loading={busy} onClick={() => void reactivate(person.full_name)}>
                   Reactivate
@@ -152,6 +192,8 @@ export function PersonnelDetailPage() {
         <div className="card">
           <h2>Details</h2>
           <dl>
+            <Row label="Member ID" value={person.member_id ?? "— (not an active member)"} />
+            <Row label="Picture ID" value={person.picture_id != null ? String(person.picture_id).padStart(2, "0") : "—"} />
             <Row label="Personnel ID" value={person.personnel_id} />
             <Row label="Institutional ID" value={person.external_id} />
             <Row label="Category" value={person.category.label} />
@@ -200,7 +242,11 @@ export function PersonnelDetailPage() {
             {detail ? (
               <>
                 {photoUrl ? <img className="photo" src={photoUrl} alt={`Profile of ${person.full_name}`} /> : <p className="muted">No photo.</p>}
-                <p className="muted small">A profile photo only. It is not used for face recognition and is not proof of identity.</p>
+                <p className="muted small">
+                  The member&apos;s picture{person.picture_id != null ? ` (Picture ID ${String(person.picture_id).padStart(2, "0")})` : ""}. While Known /
+                  Unknown recognition is on for a camera it is used to recognise the member there; the live view shows only the Member ID. It
+                  is not proof of identity.
+                </p>
                 <div className="actions">
                   <label className="button secondary">
                     <ImageUp className="icon" aria-hidden="true" />

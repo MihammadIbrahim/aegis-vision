@@ -42,6 +42,7 @@ _CONFLICTS: dict[str, tuple[str, str]] = {
     ),
     "uq_personnel_email": ("EMAIL_TAKEN", "Another person in this campus already has this email address."),
     "uq_personnel_code": ("PERSONNEL_ID_COLLISION", "A Personnel ID collided. Please try again."),
+    "uq_personnel_member_number": ("MEMBER_ID_TAKEN", "This Member ID is already used in this campus."),
     "uq_personnel_categories_code": ("CATEGORY_TAKEN", "A category with this code already exists in this campus."),
     "uq_personnel_categories_label": ("CATEGORY_TAKEN", "A category with this name already exists in this campus."),
     "uq_personnel_custom_fields_key": ("CUSTOM_FIELD_TAKEN", "A custom field with this key already exists."),
@@ -56,7 +57,7 @@ _PERSON_COLUMNS = """x.id, x.organization_id, x.campus_id, x.personnel_code, x.e
        x.email, x.phone, x.department, x.designation, x.joining_date, x.start_date, x.end_date, x.status, x.address,
        x.emergency_contact_name, x.emergency_contact_phone, x.emergency_contact_relation, x.notes,
        x.custom_attributes, x.photo_path, x.photo_content_type, x.created_via, x.import_batch_id, x.created_at,
-       x.updated_at, x.deactivated_at, x.deactivation_reason,
+       x.updated_at, x.deactivated_at, x.deactivation_reason, x.member_number, x.picture_id,
        cu.full_name AS created_by_name, uu.full_name AS updated_by_name, du.full_name AS deactivated_by_name,
        c.code AS c_code, c.label AS c_label, c.required_fields AS c_required, c.description AS c_description,
        c.is_system AS c_system, c.is_active AS c_active, c.sort_order AS c_sort,
@@ -90,10 +91,18 @@ _VALUE_COLUMNS = (
 _INSERT = (
     "INSERT INTO personnel (id, organization_id, campus_id, personnel_code, category_id, "
     + ", ".join(_VALUE_COLUMNS)
-    + ", custom_attributes, building_id, floor_id, area_id, created_via, import_batch_id, created_by, updated_by) "
+    + ", custom_attributes, building_id, floor_id, area_id, created_via, import_batch_id, created_by, updated_by, "
+    "member_number, photo_path, photo_content_type) "
     "VALUES (:id, :org, :campus, :code, :category, "
     + ", ".join(f":{c}" for c in _VALUE_COLUMNS)
-    + ", CAST(:custom AS jsonb), :building_id, :floor_id, :area_id, :via, :batch, :actor, :actor)"
+    + ", CAST(:custom AS jsonb), :building_id, :floor_id, :area_id, :via, :batch, :actor, :actor, :member_number, "
+    ":photo_path, :photo_type)"
+)
+
+# The next Member ID of the campus (decision D-030); callers hold the number lock.
+_NEXT_NUMBER = (
+    "(SELECT COALESCE(max(y.member_number), 0) + 1 FROM personnel y "
+    "WHERE y.organization_id = :org AND y.campus_id = :campus AND y.status = 'ACTIVE')"
 )
 
 
@@ -180,6 +189,8 @@ def _person(row: Any) -> Personnel:
         deactivated_by_name=row.deactivated_by_name,
         deactivated_at=row.deactivated_at,
         deactivation_reason=row.deactivation_reason,
+        member_number=row.member_number,
+        picture_id=row.picture_id,
     )
 
 
@@ -347,6 +358,9 @@ class SqlPersonnelRepository:
             "via": person.created_via,
             "batch": person.import_batch_id,
             "actor": actor_id,
+            "member_number": person.member_number,
+            "photo_path": person.photo_path,
+            "photo_type": person.photo_content_type,
         }
 
     async def add(self, person: NewPersonnel, actor_id: UUID) -> None:
@@ -373,16 +387,17 @@ class SqlPersonnelRepository:
         )
 
     async def set_status(self, personnel_id: UUID, active: bool, actor_id: UUID, reason: str | None) -> bool:
+        # Reactivation takes the next Member ID; deactivation releases it (the caller renumbers the rest).
         if active:
             statement = (
                 "UPDATE personnel x SET status = 'ACTIVE', deactivated_at = NULL, deactivated_by = NULL, "
-                "deactivation_reason = NULL, updated_by = :actor, updated_at = now() "
+                f"deactivation_reason = NULL, member_number = {_NEXT_NUMBER}, updated_by = :actor, updated_at = now() "
                 f"WHERE {_SCOPE} AND x.id = :id AND x.status = 'INACTIVE' RETURNING x.id"
             )
         else:
             statement = (
                 "UPDATE personnel x SET status = 'INACTIVE', deactivated_at = now(), deactivated_by = :actor, "
-                "deactivation_reason = :reason, updated_by = :actor, updated_at = now() "
+                "deactivation_reason = :reason, member_number = NULL, updated_by = :actor, updated_at = now() "
                 f"WHERE {_SCOPE} AND x.id = :id AND x.status = 'ACTIVE' RETURNING x.id"
             )
         result = await self._run(statement, {"id": personnel_id, "actor": actor_id, "reason": reason})
@@ -416,11 +431,40 @@ class SqlPersonnelRepository:
     async def deactivate_import(self, batch_id: UUID, actor_id: UUID, reason: str) -> list[UUID]:
         rows = await self._run(
             "UPDATE personnel x SET status = 'INACTIVE', deactivated_at = now(), deactivated_by = :actor, "
-            "deactivation_reason = :reason, updated_by = :actor, updated_at = now() "
+            "deactivation_reason = :reason, member_number = NULL, updated_by = :actor, updated_at = now() "
             f"WHERE {_SCOPE} AND x.import_batch_id = :batch AND x.status = 'ACTIVE' RETURNING x.id",
             {"batch": batch_id, "actor": actor_id, "reason": reason},
         )
         return [r[0] for r in rows]
+
+    # --- Member IDs (decision D-030) ------------------------------------------------------------------------
+
+    async def lock_member_numbers(self) -> None:
+        """One writer of the campus's Member IDs at a time, until the transaction ends."""
+        await self._run(
+            "SELECT pg_advisory_xact_lock(hashtextextended('personnel_members:' || CAST(:campus AS text), 0))"
+        )
+
+    async def member_counts(self) -> tuple[int, int | None]:
+        row = (
+            await self._run(
+                f"SELECT count(*) AS total, max(x.member_number) AS last FROM personnel x "
+                f"WHERE {_SCOPE} AND x.status = 'ACTIVE'"
+            )
+        ).one()
+        return int(row.total), row.last
+
+    async def renumber_members(self) -> int:
+        """Closes the gaps left by removed members: the ACTIVE members keep their order and are numbered 1..N again,
+        in one statement (the unique constraint is checked at commit). The Picture ID is generated from the Member
+        ID, so it moves with it. Returns how many members got a new number."""
+        rows = await self._run(
+            "UPDATE personnel p SET member_number = o.n FROM ("
+            "  SELECT x.id, row_number() OVER (ORDER BY x.member_number, x.id) AS n FROM personnel x"
+            f"   WHERE {_SCOPE} AND x.status = 'ACTIVE') o "
+            "WHERE p.id = o.id AND p.member_number <> o.n RETURNING p.id"
+        )
+        return len(rows.all())
 
     async def audit_trail(self, target_type: str, target_id: UUID) -> list[AuditEntry]:
         rows = await self._session.execute(
@@ -461,4 +505,6 @@ def _summary(row: Any) -> PersonnelSummary:
         building_name=row.building_name,
         floor_name=row.floor_name,
         area_name=row.area_name,
+        member_number=row.member_number,
+        picture_id=row.picture_id,
     )

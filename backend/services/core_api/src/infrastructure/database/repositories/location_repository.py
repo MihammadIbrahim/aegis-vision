@@ -247,10 +247,10 @@ class SqlLocationRepository:
 
     async def linked_cameras(self) -> list[LinkedCamera]:
         rows = await self._run(
-            f"SELECT x.id AS camera_id, x.display_name, {_PATH_COLUMNS} FROM cameras x {_PATH_JOINS} "
+            f"SELECT x.id AS camera_id, x.display_name, x.camera_code, {_PATH_COLUMNS} FROM cameras x {_PATH_JOINS} "
             "WHERE x.organization_id = :org AND x.campus_id = :campus ORDER BY lower(x.display_name)"
         )
-        return [LinkedCamera(r.camera_id, r.display_name, _path(r)) for r in rows]
+        return [LinkedCamera(r.camera_id, r.display_name, _path(r), r.camera_code) for r in rows]
 
     async def linked_guards(self) -> list[LinkedGuard]:
         rows = await self._run(
@@ -294,17 +294,6 @@ class SqlLocationRepository:
     async def camera_exists(self, camera_id: UUID) -> bool:
         row = (await self._run(f"SELECT 1 FROM cameras WHERE {_SCOPE} AND id = :id", {"id": camera_id}, "id")).first()
         return row is not None
-
-    async def set_camera_location(self, camera_id: UUID, target: LocationTarget | None) -> None:
-        await self._run(
-            "UPDATE cameras SET building_id = :building_id, floor_id = :floor_id, area_id = :area_id "
-            f"WHERE {_SCOPE} AND id = :id",
-            {"id": camera_id, **_link(target)},
-            "id",
-            "building_id",
-            "floor_id",
-            "area_id",
-        )
 
     async def own_guard_location(self) -> dict[str, object] | None:
         row = (await self._session.execute(text("SELECT * FROM app_guard_location()"))).mappings().one_or_none()

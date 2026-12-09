@@ -45,8 +45,28 @@ async def test_all_measured_services_operational(tmp_path: Path) -> None:
     assert report.overall_status == "OPERATIONAL" and report.problems == []
     assert services["core_api"].metrics["uptime_seconds"] == 7200
     assert services["database"].metrics["pgvector_installed"] is True
-    assert services["cv_workers"].metrics == {"detection_intake_enabled": False}
+    assert services["cv_workers"].metrics == {
+        "cameras_reporting": 0, "last_report_at": None, "detection_intake_enabled": False
+    }  # fmt: skip
+    assert services["video_ingestion"].status == "NOT_DEPLOYED"  # no activity source given: never shown as running
     assert report.summary == "All deployed services operational (4 planned services not deployed)"
+
+
+async def test_workers_that_reported_recently_are_operational(tmp_path: Path) -> None:
+    async def activity(recent_seconds: int) -> dict[str, Any]:
+        assert recent_seconds == 300
+        return {"ingestion_cameras_recent": 3, "ingestion_last_report": NOW, "vision_cameras_recent": 0,
+                "vision_last_report": NOW - timedelta(hours=1)}  # fmt: skip
+
+    check = _check(tmp_path, warning=99, critical=100)
+    check._workers = activity
+    report = await check.execute()
+    services = {s.key: s for s in report.services}
+    assert services["video_ingestion"].status == "OPERATIONAL"
+    assert services["video_ingestion"].detail == "Reported on 3 cameras in the last 5 minutes."
+    assert services["cv_workers"].status == "NOT_DEPLOYED"
+    assert "Last report: " in services["cv_workers"].detail
+    assert report.summary == "All deployed services operational (3 planned services not deployed)"
 
 
 async def test_database_down_means_platform_down(tmp_path: Path) -> None:

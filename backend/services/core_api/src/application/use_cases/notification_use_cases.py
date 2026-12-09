@@ -3,7 +3,7 @@ pushed to devices (no FCM or WebSocket integration exists)."""
 
 from uuid import UUID
 
-from src.domain.entities.notification import Notification
+from src.domain.entities.notification import Notification, NotificationFilter
 from src.domain.exceptions.domain_errors import NotFound
 from src.domain.repositories.i_notification_repo import INotificationRepository
 from src.domain.repositories.i_unit_of_work import ITransaction
@@ -14,8 +14,8 @@ class ManageNotifications:
         self._notifications = notifications
         self._transaction = transaction
 
-    async def list(self, *, unread_only: bool, limit: int) -> list[Notification]:
-        return await self._notifications.list_notifications(unread_only=unread_only, limit=limit)
+    async def list(self, where: NotificationFilter) -> list[Notification]:
+        return await self._notifications.list_notifications(where)
 
     async def read(self, notification_id: UUID) -> None:
         if not await self._notifications.mark_read(notification_id):

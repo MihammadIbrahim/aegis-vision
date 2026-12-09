@@ -250,7 +250,8 @@ describe("manual reports", () => {
     renderAs("SUPERVISOR", <ReportsPage />);
     expect((await screen.findByRole("link", { name: "Suspicious Person" })).getAttribute("href")).toBe("/manual-reports/r1");
     expect(screen.getByText(/They are not AI alerts/)).toBeTruthy();
-    expect(calls[0].url).toBe("/api/v1/manual-reports?limit=26&offset=0");
+    // Since the audit fixes the page also loads the location tree for its location filter.
+    expect(calls.find((c) => c.url.includes("/manual-reports"))?.url).toBe("/api/v1/manual-reports?limit=26&offset=0");
   });
 
   it("marks a report as reviewed with a note, and never asks for a photo that does not exist", async () => {
@@ -291,6 +292,8 @@ describe("notifications", () => {
 
   it("lists, filters by type, and marks one or all as read", async () => {
     const calls = mockApi([
+      // The type filter is applied by the server (GET /notifications?kind=…).
+      { method: "GET", url: /\/notifications\?.*kind=MANUAL_REPORT_SUBMITTED/, body: [ITEMS[1]] },
       { method: "GET", url: /\/notifications\?/, body: ITEMS },
       { method: "POST", url: /\/n1\/read$/, body: null, status: 204 },
       { method: "POST", url: /read-all$/, body: { marked_read: 1 } },
@@ -301,8 +304,10 @@ describe("notifications", () => {
     expect(calls[0].url).toBe("/api/v1/notifications?unread_only=false&limit=100");
 
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "MANUAL_REPORT_SUBMITTED" } });
-    expect(screen.queryByText("Weapon detected: Gate Camera")).toBeNull();
+    await waitFor(() => expect(screen.queryByText("Weapon detected: Gate Camera")).toBeNull());
+    expect(sent(calls, "GET", /kind=MANUAL_REPORT_SUBMITTED/)).toHaveLength(1);
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "" } });
+    expect(await screen.findByText("Weapon detected: Gate Camera")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Mark as read" }));
     await waitFor(() => expect(sent(calls, "POST", /\/n1\/read$/)).toHaveLength(1));

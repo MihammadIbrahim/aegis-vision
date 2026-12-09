@@ -192,7 +192,10 @@ async def test_alert_notifications_are_claimed_for_push_once_and_carry_no_names(
         "kind": "ALERT_NEW",
         "notification_id": message.data["notification_id"],
         "alert_id": alert_id,
+        "alert_type": "WEAPON",
+        "priority": "HIGH",
     }
+    assert message.data_only  # the Guard app's looping alarm wakes even when the app is killed
     assert "Gate" not in message.title + message.body and message.channel_id == "security-alarm"
     # Claimed once: nothing is pushed twice, even by another process.
     assert await dispatch_once(app.state.session_factory, sender, max_age_seconds=600) == 0
