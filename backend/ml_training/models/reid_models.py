@@ -216,7 +216,7 @@ class ResNet50IBNa(nn.Module):
 
 @dataclass(frozen=True)
 class ReidModelSpec:
-    backbone: str = "osnet_x1_0"
+    backbone: str = "resnet50_ibn_a"
     num_classes: int = 751
     embed_dim: int = 512
     pretrained: bool = True  # ImageNet weights for ResNet50-IBN; for OSNet pass ``pretrained_path``
@@ -257,7 +257,9 @@ class ReidModel(nn.Module):
             self.backbone: nn.Module = OSNet(channels=channels, feature_dim=512)
             in_features = 512
             if spec.pretrained_path:
-                load_pretrained(self.backbone, Path(spec.pretrained_path))
+                loaded, _ = load_pretrained(self.backbone, Path(spec.pretrained_path))
+                if loaded == 0:
+                    raise PretrainedWeightsError(f"no tensor of {spec.pretrained_path} matches {spec.backbone}")
         else:
             self.backbone = ResNet50IBNa(pretrained=spec.pretrained)
             in_features = ResNet50IBNa.feature_dim
@@ -303,19 +305,57 @@ def load_pretrained(module: nn.Module, path: Path) -> tuple[int, int]:
     return loaded, skipped
 
 
+class PretrainedWeightsError(RuntimeError):
+    """The config asks for pretrained weights that are not available."""
+
+
+def check_pretrained(spec: ReidModelSpec) -> str:
+    """Fails fast, before any GPU time is spent, when the backbone would silently start from random weights.
+
+    * ``resnet50_ibn_a`` + ``pretrained: true``: torchvision's ImageNet ResNet-50 weights (downloaded once).
+    * ``osnet_*`` + ``pretrained: true``: needs ``pretrained_path`` (torchreid's ImageNet OSNet weights); missing → error.
+    * ``pretrained: false``: an explicit choice to train from scratch (tests, ablations) — allowed, and reported.
+    Returns a one-line description for the run log and summary."""
+    if not spec.pretrained:
+        return f"{spec.backbone}: random initialisation (pretrained: false) — expect clearly lower accuracy"
+    if spec.backbone.startswith("osnet"):
+        if not spec.pretrained_path:
+            raise PretrainedWeightsError(
+                f"{spec.backbone} with pretrained: true needs model.pretrained_path (torchreid's ImageNet weights, e.g. "
+                "osnet_x1_0_imagenet.pth), or use backbone resnet50_ibn_a (ImageNet weights from torchvision). "
+                "Set pretrained: false only to train from scratch on purpose."
+            )
+        if not Path(spec.pretrained_path).is_file():
+            raise PretrainedWeightsError(f"model.pretrained_path {spec.pretrained_path} does not exist")
+        return f"{spec.backbone}: ImageNet weights from {spec.pretrained_path}"
+    return f"{spec.backbone}: torchvision ImageNet ResNet-50 weights (IMAGENET1K_V2)"
+
+
 def build_reid_model(spec: ReidModelSpec) -> ReidModel:
     return ReidModel(spec)
 
 
 class ReidOnnxWrapper(nn.Module):
-    """Export-time wrapper: images → L2-normalised 512-D embeddings."""
+    """Export-time wrapper: images → L2-normalised 512-D embeddings.
 
-    def __init__(self, model: ReidModel) -> None:
+    ``flip_mean=True`` (default) bakes the flip test-time augmentation into the graph: the embedding is
+    ``normalize(f(x) + f(mirror(x)))``, exactly what ``evaluate_reid.torch_embedder(flip_tta=True)`` computed when the
+    LIKELY / UNCERTAIN bands were calibrated. The runtime then gets calibrated similarities without knowing about TTA.
+    """
+
+    def __init__(self, model: ReidModel, *, flip_mean: bool = True) -> None:
         super().__init__()
         self.model = model
         self.model.eval()
+        self.flip_mean = flip_mean
+
+    def _post(self, images: torch.Tensor) -> torch.Tensor:
+        _, _, post = self.model.neck(self.model.backbone(images))
+        return post
 
     def forward(self, images: torch.Tensor) -> torch.Tensor:
-        features = self.model.backbone(images)
-        _, _, post = self.model.neck(features)
-        return F.normalize(post, dim=1)
+        # Each half is normalised first, as torch_embedder does (the model's eval output is already unit length).
+        embedding = F.normalize(self._post(images), dim=1)
+        if self.flip_mean:
+            embedding = embedding + F.normalize(self._post(torch.flip(images, dims=[3])), dim=1)
+        return F.normalize(embedding, dim=1)

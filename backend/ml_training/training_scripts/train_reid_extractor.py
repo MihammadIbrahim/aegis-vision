@@ -42,7 +42,7 @@ from data_utils.common import (
 from data_utils.reid_datasets import PKSampler, ReidDataset, ReidItem, holdout_identities, parse_reid_dataset, relabel, train_transform
 from evaluation.evaluate_reid import evaluate_split, torch_embedder
 from models.losses import ReidCriterion
-from models.reid_models import ReidModel, ReidModelSpec
+from models.reid_models import ReidModel, ReidModelSpec, check_pretrained
 
 logger = logging.getLogger("train_reid")
 
@@ -52,12 +52,19 @@ def gather_data(config: dict[str, Any]) -> tuple[list[ReidItem], list[ReidItem],
     main = parse_reid_dataset(Path(data_cfg["root"]), data_cfg["layout"])
     train = list(main.train)
     offset = max((i.pid for i in train), default=0) + 1
+    used_extra = []
     for extra in data_cfg.get("extra_train", []) or []:
+        if not Path(extra["root"]).is_dir():
+            if extra.get("optional", False):
+                logger.warning("extra training set %s not found: skipped (optional)", extra["root"])
+                continue
+            raise FileNotFoundError(f"extra training set {extra['root']} not found (mark it optional: true to skip)")
+        used_extra.append(extra["root"])
         other = parse_reid_dataset(Path(extra["root"]), extra["layout"])
         train += [ReidItem(i.path, i.pid + offset, i.camid + 1000) for i in other.train]  # distinct ids and cameras
         offset = max(i.pid for i in train) + 1
     train, val_query, val_gallery = holdout_identities(train, float(data_cfg.get("holdout_identity_fraction", 0.1)), int(config.get("seed", 42)))
-    info = {"train_images": len(train), "train_identities": len({i.pid for i in train}), "val_query": len(val_query), "val_gallery": len(val_gallery), "test": main.summary()}
+    info = {"train_images": len(train), "train_identities": len({i.pid for i in train}), "val_query": len(val_query), "val_gallery": len(val_gallery), "test": main.summary(), "extra_train": used_extra}
     return train, val_query, val_gallery, list(main.query), list(main.gallery), info
 
 
@@ -81,7 +88,7 @@ def train(config: dict[str, Any], *, config_path: Path | None = None, resume: Pa
     loader = DataLoader(dataset, batch_size=sampler.batch_size, sampler=sampler, num_workers=workers, drop_last=True, pin_memory=compute.device.type == "cuda", persistent_workers=workers > 0)
 
     spec = ReidModelSpec(
-        backbone=model_cfg.get("backbone", "osnet_x1_0"),
+        backbone=model_cfg.get("backbone", "resnet50_ibn_a"),
         num_classes=num_classes,
         embed_dim=int(model_cfg.get("embed_dim", 512)),
         pretrained=bool(model_cfg.get("pretrained", True)),
@@ -89,6 +96,9 @@ def train(config: dict[str, Any], *, config_path: Path | None = None, resume: Pa
         height=height,
         width=width,
     )
+    weights = check_pretrained(spec)  # before any data loading on the GPU: never train from random weights by accident
+    config.setdefault("model", {})["backbone"] = spec.backbone  # stored with the checkpoint: export rebuilds this backbone
+    logger.info("backbone: %s", weights)
     model = ReidModel(spec).to(compute.device)
     criterion = ReidCriterion(
         num_classes,
@@ -189,6 +199,8 @@ def train(config: dict[str, Any], *, config_path: Path | None = None, resume: Pa
         "best_checkpoint": str(run_dir / "best.pt"),
         "best_epoch": int(best_state["epoch"]),
         "best_val_mAP": best_map,
+        "backbone_weights": weights,
+        "flip_tta": bool(eval_cfg.get("flip_tta", True)),
         "bands_from_val": bands,
         "data": data_info,
         "compute": compute.describe(),

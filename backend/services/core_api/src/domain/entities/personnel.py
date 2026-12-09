@@ -4,6 +4,9 @@ a record or photograph is never proof of who appears on camera.
 
 - **Personnel ID:** the system-generated ``personnel_code`` (``PSN-`` + 10 characters). Email and
   phone are never identifiers.
+- **Member ID** (``member_number``, decision D-030): the campus's sequential number of an ACTIVE member (shown as
+  01, 02 … 10, 11), and the **Picture ID** (``picture_id``) that always equals it. When a member is removed, every
+  later member moves down by one and their Picture ID with them. The internal ``id`` (UUID) never changes.
 - **Institutional ID** (``external_id``): the organization's own ID, optional, unique per campus.
 - **Category:** one of the campus's configurable categories. A category can make some optional
   canonical fields required (``required_fields``).
@@ -171,6 +174,8 @@ class PersonnelSummary:
     building_name: str | None = None
     floor_name: str | None = None
     area_name: str | None = None
+    member_number: int | None = None  # ACTIVE members only (D-030)
+    picture_id: int | None = None  # always equal to member_number
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +202,22 @@ class Personnel:
     deactivated_by_name: str | None = None
     deactivated_at: datetime | None = None
     deactivation_reason: str | None = None
+    member_number: int | None = None  # ACTIVE members only (D-030)
+    picture_id: int | None = None  # always equal to member_number
+
+
+@dataclass(frozen=True, slots=True)
+class MemberSummary:
+    """The campus's counter at the top of the Personnel page (D-030)."""
+
+    total_members: int
+    last_used_id: int | None
+    next_id: int
+
+
+def format_member_number(number: int | None) -> str | None:
+    """Two digits at least: 1 → ``01``, 11 → ``11``, 105 → ``105``."""
+    return None if number is None else f"{number:02d}"
 
 
 @dataclass(frozen=True, slots=True)

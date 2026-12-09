@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 
-import { download } from "../../../api/client";
 import { imports } from "../api";
 import type { ImportDetail, ImportIssue, PreviewRow } from "../types";
 import { Check, FileDown, Upload } from "lucide-react";
@@ -61,7 +60,7 @@ export function ResultStep({
   }
 
   const annotated = () =>
-    download(`/personnel-imports/${batch.id}/annotated-workbook`, `${batch.original_filename.replace(/\.[^.]+$/, "")}-validation.xlsx`).catch(
+    imports.annotated(batch.id, `${batch.original_filename.replace(/\.[^.]+$/, "")}-validation.xlsx`).catch(
       setError,
     );
 
@@ -74,6 +73,7 @@ export function ResultStep({
         <span>Valid rows: {batch.valid_rows ?? 0}</span>
         <span className="text-error">Blocking errors: {batch.error_count}</span>
         <span className="text-warning">Warnings: {batch.warning_count}</span>
+        {batch.picture_count != null && <span>Pictures uploaded: {batch.picture_count}</span>}
       </div>
       {batch.failure_reason && <div className="notice warning">{batch.failure_reason}</div>}
       {batch.status === "INVALID" ? (
@@ -106,6 +106,11 @@ export function ResultStep({
             empty="No rows to preview."
             columns={[
               { key: "row", header: "Row", align: "right", render: (p) => p.row_number },
+              {
+                key: "member",
+                header: "Member ID",
+                render: (p) => (p.member_number != null ? <span className="mono">{String(p.member_number).padStart(2, "0")}</span> : "—"),
+              },
               { key: "name", header: "Name", render: (p) => String(p.values.full_name ?? "") },
               { key: "category", header: "Category", render: (p) => p.category },
               { key: "external", header: "Institutional ID", render: (p) => String(p.values.external_id ?? "—") },

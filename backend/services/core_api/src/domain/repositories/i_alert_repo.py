@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Protocol
 from uuid import UUID
 
-from src.domain.entities.alert import Alert, AlertEvent, AlertMessage, AlertStatus
+from src.domain.entities.alert import Alert, AlertEvent, AlertMessage, AlertStatus, AlertVerdict
 from src.domain.entities.location import LocationTarget
 
 
@@ -37,10 +37,15 @@ class Detection:
     detected_at: datetime
     detection_id: str | None
     snapshot_ref: str | None
+    # Decision D-032: what the detector saw, for offline review (all optional; old workers send none).
+    model_version: str | None = None
+    bbox: dict[str, object] | None = None
+    raw_label: str | None = None
 
 
 class IAlertRepository(Protocol):
     async def ingest(self, detection: Detection, *, dedup_seconds: int) -> tuple[UUID | None, str]: ...
+    async def record_detection_details(self, alert_id: UUID, detection: Detection, *, staging_seconds: int) -> None: ...
     async def list_alerts(self, where: AlertFilter) -> list[Alert]: ...
     async def get(self, alert_id: UUID, *, lock: bool = False) -> Alert | None: ...
     async def history(self, alert_id: UUID) -> list[AlertEvent]: ...
@@ -48,7 +53,15 @@ class IAlertRepository(Protocol):
     async def guard_action(
         self, alert_id: UUID, action: str, client_action_id: UUID | None
     ) -> tuple[str, str | None]: ...
-    async def close(self, alert_id: UUID, status: AlertStatus, actor_id: UUID, note: str | None) -> None: ...
+    async def close(
+        self,
+        alert_id: UUID,
+        status: AlertStatus,
+        actor_id: UUID,
+        note: str | None,
+        verdict: AlertVerdict | None = None,
+        ml_feedback_days: int = 0,
+    ) -> None: ...
     async def set_status(self, alert_id: UUID, status: AlertStatus) -> None: ...
     async def add_event(
         self,

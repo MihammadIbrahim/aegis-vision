@@ -44,6 +44,10 @@ def prepare(config: dict[str, object]) -> dict[str, object]:
             seed=int(config.get("seed", 42)),  # type: ignore[call-overload]
             keep_negatives=bool(source.get("keep_negatives", True)),
             respect_source_splits=bool(source.get("respect_source_splits", True)),
+            source_tag=str(source.get("tag") or Path(source["path"]).name),
+            split_by=source.get("split_by", "sequence"),
+            sequence_window=int(source.get("sequence_window", 100)),
+            sequence_pattern=source.get("sequence_pattern"),
         )
         reports[source["path"]] = report.as_dict()
     summary = {"sources": reports, "layout": verify_layout(out_root), "data_yaml": str(out_root / "data.yaml")}

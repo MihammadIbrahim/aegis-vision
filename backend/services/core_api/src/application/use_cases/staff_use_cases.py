@@ -48,6 +48,8 @@ GUARD_DETAILS_UPDATED = "GUARD_DETAILS_UPDATED"
 GUARD_PASSWORD_SET = "GUARD_PASSWORD_SET"
 GUARD_LOCATION_ASSIGNED = "GUARD_LOCATION_ASSIGNED"
 GUARD_LOCATION_CLEARED = "GUARD_LOCATION_CLEARED"
+SUPERVISOR_DETAILS_UPDATED = "SUPERVISOR_DETAILS_UPDATED"
+SUPERVISOR_PASSWORD_SET = "SUPERVISOR_PASSWORD_SET"
 STAFF_DEACTIVATED = "STAFF_DEACTIVATED"
 STAFF_REACTIVATED = "STAFF_REACTIVATED"
 NOTIFY_GUARD_UPDATED = "GUARD_UPDATED"
@@ -99,6 +101,14 @@ class _StaffBase:
             raise PermissionDenied("Only Guards can be changed here.", code="GUARD_ONLY")
         if member.status is not AccountStatus.ACTIVE:
             raise PermissionDenied("Reactivate this Guard before changing it.", code="STAFF_INACTIVE")
+        return member
+
+    async def _active_supervisor(self, actor: User, user_id: UUID) -> StaffMember:
+        member = await self._visible(actor, user_id)  # Supervisors are visible to Admins only
+        if member.role is not UserRole.SUPERVISOR:
+            raise PermissionDenied("Only Supervisors can be changed here.", code="SUPERVISOR_ONLY")
+        if member.status is not AccountStatus.ACTIVE:
+            raise PermissionDenied("Reactivate this Supervisor before changing it.", code="STAFF_INACTIVE")
         return member
 
     async def _confirm_password(self, current_password: str) -> None:
@@ -204,6 +214,53 @@ class SetGuardPassword(_StaffBase):
             NOTIFY_GUARD_PASSWORD_SET,
             "set a new password for",
         )
+        await self._transaction.commit()
+
+
+class UpdateSupervisorDetails(_StaffBase):
+    """An Admin changes a Supervisor's full name, username and phone number (own password required). The email
+    stays with the Supervisor's own verified flow. Admins only; Supervisors never change other Supervisors."""
+
+    async def execute(
+        self, actor: User, user_id: UUID, *, full_name: str, username: str, phone: str, current_password: str
+    ) -> StaffMember:
+        ensure_staff_admin(actor)
+        name, user, number = check_full_name(full_name), check_username(username), check_phone(phone)
+        supervisor = await self._active_supervisor(actor, user_id)
+        await self._confirm_password(current_password)
+        changed = [
+            field
+            for field, before, after in (
+                ("full_name", supervisor.full_name, name),
+                ("username", supervisor.username, user),
+                ("phone", supervisor.phone, number),
+            )
+            if before != after
+        ]
+        if changed:
+            if not await self._repo.update_supervisor_details(user_id, name, user, number):
+                raise _missing()
+            await self._record(actor, supervisor, SUPERVISOR_DETAILS_UPDATED, {"fields": changed}, None, "")
+        updated = await self._repo.get_staff(user_id)  # read back before commit: the RLS actor is per transaction
+        if updated is None:
+            raise _missing()
+        await self._transaction.commit()
+        return updated
+
+
+class SetSupervisorPassword(_StaffBase):
+    """An Admin sets a Supervisor's password (own password required); the Supervisor's earlier sessions stop working
+    and pending profile changes are superseded. Admins only."""
+
+    async def execute(self, actor: User, user_id: UUID, *, new_password: str, current_password: str) -> None:
+        ensure_staff_admin(actor)
+        supervisor = await self._active_supervisor(actor, user_id)
+        check_password(new_password, username=supervisor.username or supervisor.display_id, email=supervisor.email)
+        await self._confirm_password(current_password)
+        assert self._hasher is not None
+        if not await self._repo.set_supervisor_password(user_id, self._hasher.hash(new_password)):
+            raise _missing()
+        await self._record(actor, supervisor, SUPERVISOR_PASSWORD_SET, {"fields": ["password"]}, None, "")
         await self._transaction.commit()
 
 

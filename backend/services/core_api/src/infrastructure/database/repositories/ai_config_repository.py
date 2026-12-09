@@ -55,7 +55,8 @@ _CAMPUS_SAVE = _uuid_sql(
     "actor",
 )
 _CAMERAS = _uuid_sql(
-    f"""SELECT c.id, c.display_name, b.name AS building_name, f.name AS floor_name, a.name AS area_name,
+    f"""SELECT c.id, c.display_name, c.assignment_status, c.camera_code,
+               b.name AS building_name, f.name AS floor_name, a.name AS area_name,
                {", ".join(f"COALESCE(s.{n}, false) AS {n}" for n in _NAMES)}, s.camera_id IS NOT NULL AS customized,
                s.updated_by_name, s.updated_at, COALESCE(st.state, 'UNKNOWN') AS stream_state,
                ai.modules AS running, ai.frames_per_second, ai.last_error, ai.reported_at
@@ -143,6 +144,8 @@ class SqlAiConfigRepository:
                     reported_at=r.reported_at,
                     updated_by_name=r.updated_by_name,
                     updated_at=r.updated_at,
+                    assigned=r.assignment_status == "ASSIGNED",
+                    camera_code=r.camera_code,
                 )
             )
         return result

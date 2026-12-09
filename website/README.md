@@ -35,6 +35,25 @@ Detail (`src/features/assistant/`). Read-only and without uploads: the Core API 
 under Row-Level Security (`/api/v1/assistant/*`); the page shows grounded text, tables, bars and timelines, clickable
 references, the tools and queries used, a missing-data banner and an honest provider badge (`AI_LLM_PROVIDER`).
 
+## Human-in-the-loop feedback and the 24-hour evidence staging queue (decision D-032)
+
+- **Evidence page** (no new navigation item) has two tabs:
+  - **"Last 24 Hours"** (`?tab=staging`, `StagingQueue`);
+  - **"Permanent Evidence Vault"** (the default).
+- **Vault state** is shown by `VaultPromotion` / `VaultBadge` in `src/features/video/components/` on the staging list,
+  Alert Detail and the Incident page's linked alerts. Each alert shows either:
+  - **"In Permanent Vault"**, with "View in Vault"; or
+  - **"Temporary · Expires in Xh Ym"**, with **"Save to Permanent Vault"** (`POST /evidence/promote-alert`;
+    idempotent).
+- **Resolve / dismiss dialogs** offer an optional **Verdict** (`ConfirmDialog`'s `choice`):
+  - Resolve: Confirmed threat;
+  - Dismiss: False alarm / Duplicate / Test.
+
+  The verdict is sent only when one is chosen.
+- **Chatbot answers** have 👍 / 👎 (`AnswerFeedback`, `aria-pressed`; a second click clears it).
+- There is no annotation editor, no consent screen and no retraining control. Retraining stays a manual, offline step
+  (`backend/ml_training/export_hitl_feedback.py`).
+
 ## Check
 
 ```bash
@@ -90,6 +109,8 @@ access token is kept in `sessionStorage` and removed on sign-out or when the tab
 - `src/test/d026.test.tsx`: the WebSocket client, live pages and chats, the connection indicator, sign-out on
   `ORGANIZATION_INACTIVE`, ringing, the call dock and the honest call notices (fake socket and voice client from
   `src/test/realtimeFakes.ts`; no test opens a real socket).
+- `src/test/d032.test.tsx`: the Evidence tabs, the vault badge and promotion (created / already saved), verdict choices
+  in the resolve / dismiss dialogs, and the chatbot thumbs.
 - `smoke/`: live checks through the dev proxy against a real API on a scratch database (see
   `smoke/README.md`), including `realtime_comms_smoke.py` (Guards, an Admin and a Supervisor on WebSockets at once) and
   `chatbot_smoke.py` (the chatbot's answers against independent REST counts).

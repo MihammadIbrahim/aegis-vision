@@ -25,7 +25,7 @@ import shutil
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
@@ -65,16 +65,36 @@ CLIP_AROUND = timedelta(seconds=5)
 _JPEG = {"Cache-Control": "no-store"}
 
 
+DEFAULT_BANDS = (0.75, 0.55)  # only without a loadable manifest and without REID_*_THRESHOLD settings
+
+
+def bands(settings: Any) -> tuple[float, float]:
+    """(likely, uncertain): the Re-ID manifest's calibrated bands, unless REID_LIKELY_THRESHOLD /
+    REID_UNCERTAIN_THRESHOLD override them (decision D-031)."""
+    likely, uncertain = DEFAULT_BANDS
+    try:
+        calibrated = load_embedder(settings.reid_model_manifest).thresholds
+        likely, uncertain = calibrated.likely, calibrated.uncertain
+    except ReIdModelUnavailable:
+        pass
+    if settings.reid_likely_threshold is not None:
+        likely = settings.reid_likely_threshold
+    if settings.reid_uncertain_threshold is not None:
+        uncertain = settings.reid_uncertain_threshold
+    return likely, min(uncertain, likely)
+
+
 def _service(actor: User | None, session: AsyncSession, request: Request) -> PersonSearchService:
     settings = request.app.state.settings
     manifest = settings.reid_model_manifest
+    likely, uncertain = bands(settings)
     return PersonSearchService(
         SqlPersonSearchRepository(session, actor),
         request.app.state.media_storage,
         SqlOrganizationAuditLog(session),
         SqlTransaction(session),
-        likely=settings.reid_likely_threshold,
-        uncertain=settings.reid_uncertain_threshold,
+        likely=likely,
+        uncertain=uncertain,
         max_results=settings.person_search_max_results,
         embedder=(lambda: load_embedder(manifest)) if manifest else None,
         incidents=incident_service(actor, session) if actor is not None else None,
@@ -90,12 +110,13 @@ async def model_status(request: Request, actor: StaffDep) -> ModelStatusResponse
         version = load_embedder(settings.reid_model_manifest).version
     except ReIdModelUnavailable as error:
         reason = str(error)
+    likely, uncertain = bands(settings)
     return ModelStatusResponse(
         photo_search_available=version is not None,
         model_version=version,
         reason=reason,
-        likely_threshold=settings.reid_likely_threshold,
-        uncertain_threshold=settings.reid_uncertain_threshold,
+        likely_threshold=likely,
+        uncertain_threshold=uncertain,
     )
 
 

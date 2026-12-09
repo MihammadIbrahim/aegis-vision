@@ -12,18 +12,23 @@
 Another campus's alert, or an alert not sent to the Guard, answers 404.
 """
 
+import logging
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
+from src.application.interfaces.i_campus_media_storage import ICampusMediaStorage
 from src.application.use_cases.location_use_cases import LocationResolver
 from src.domain.entities.alert import (
+    DISMISS_VERDICTS,
+    RESOLVE_VERDICTS,
     Alert,
     AlertEscalation,
     AlertEvent,
     AlertMessage,
     AlertStatus,
     AlertType,
+    AlertVerdict,
     EscalationScope,
     GuardAction,
 )
@@ -45,6 +50,8 @@ from src.domain.repositories.i_audit_log_repo import IOrganizationAuditLog
 from src.domain.repositories.i_location_repo import ILocationRepository
 from src.domain.repositories.i_unit_of_work import ITransaction
 from src.domain.value_objects.enums import UserRole
+
+logger = logging.getLogger(__name__)
 
 MAX_NOTE = 1000
 MAX_MESSAGE = 2000
@@ -84,10 +91,18 @@ class IngestResult:
 
 
 class IngestDetection:
-    def __init__(self, alerts: IAlertRepository, transaction: ITransaction, *, dedup_seconds: int) -> None:
+    def __init__(
+        self,
+        alerts: IAlertRepository,
+        transaction: ITransaction,
+        *,
+        dedup_seconds: int,
+        snapshot_staging_seconds: int = 24 * 3600,
+    ) -> None:
         self._alerts = alerts
         self._transaction = transaction
         self._dedup = dedup_seconds
+        self._staging = snapshot_staging_seconds
 
     async def execute(self, detection: Detection) -> IngestResult:
         AlertType(detection.alert_type)  # validated again by the database
@@ -97,8 +112,63 @@ class IngestDetection:
             if outcome == "CAMERA_NOT_FOUND":
                 raise NotFound("Camera not found or its organization is not active.", code="CAMERA_NOT_FOUND")
             raise ValidationFailed("Unknown detection type.", code="INVALID_TYPE")
+        if outcome == "CREATED":
+            # Decision D-032: the detector's model, box and label, and the snapshot's 24-hour staging deadline.
+            await self._alerts.record_detection_details(alert_id, detection, staging_seconds=self._staging)
         await self._transaction.commit()
         return IngestResult(alert_id, outcome)
+
+
+# --- Snapshot staging cleanup (decision D-032) ---------------------------------------------------------
+
+
+class ISnapshotStaging(Protocol):
+    async def snapshots_due(self, default_seconds: int, limit: int) -> list[Any]: ...
+    async def expire_snapshots(self, alert_ids: list[UUID]) -> int: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotCleanupReport:
+    expired: int  # alerts marked snapshot_expired
+    files_removed: int  # temporary snapshot files erased from the live tier
+    failed: int  # files that could not be erased (left for the next run)
+
+
+class AlertSnapshotCleanup:
+    """Erases temporary detector snapshots (``live`` tier) whose 24-hour staging period ended and that are not
+    held for offline model review, then marks the alerts ``snapshot_expired``. Runs in the caller's transaction:
+    the due rows stay locked until commit, so a verdict cannot race a deletion.
+
+    Never deletes a database row and never touches the ``evidence`` tier: an item saved to the vault is an
+    independent copy, so erasing the staging file never affects it."""
+
+    def __init__(self, staging: ISnapshotStaging, storage: ICampusMediaStorage, *, batch: int = 500) -> None:
+        self._staging = staging
+        self._storage = storage
+        self._batch = batch
+
+    async def run(self, *, default_seconds: int) -> SnapshotCleanupReport:
+        rows = await self._staging.snapshots_due(default_seconds, self._batch)
+        done: list[UUID] = []
+        removed = failed = 0
+        for row in rows:
+            try:
+                path = self._storage.tier_path("live", row.organization_id, row.campus_id, row.snapshot_ref)
+            except ValueError:
+                logger.warning("alert %s: snapshot reference outside its campus folder; marked expired", row.alert_id)
+                done.append(row.alert_id)
+                continue
+            try:
+                if path.is_file():
+                    path.unlink()
+                    removed += 1
+            except OSError as error:
+                failed += 1
+                logger.error("alert %s: temporary snapshot could not be erased: %s", row.alert_id, error)
+                continue
+            done.append(row.alert_id)
+        expired = await self._staging.expire_snapshots(done)
+        return SnapshotCleanupReport(expired, removed, failed)
 
 
 # --- Reading -------------------------------------------------------------------------------------------
@@ -188,31 +258,64 @@ class _StaffAction:
 
 
 class CloseAlert(_StaffAction):
-    """Resolve (optional note) or dismiss (reason required). Both are final."""
+    """Resolve (optional note) or dismiss (reason required). Both are final.
+
+    Decision D-032: an optional structured verdict, CONFIRMED_THREAT on a resolve and FALSE_ALARM, DUPLICATE or
+    TEST on a dismiss. CONFIRMED_THREAT and FALSE_ALARM keep a detector snapshot still on disk for offline model
+    review (``ml_feedback_days``); nothing is learned online."""
+
+    def __init__(
+        self,
+        alerts: IAlertRepository,
+        audit: IOrganizationAuditLog,
+        transaction: ITransaction,
+        *,
+        ml_feedback_days: int = 30,
+    ) -> None:
+        super().__init__(alerts, audit, transaction)
+        self._ml_feedback_days = ml_feedback_days
 
     async def execute(
-        self, actor: User, alert_id: UUID, status: AlertStatus, note: str | None, client_action_id: UUID | None
+        self,
+        actor: User,
+        alert_id: UUID,
+        status: AlertStatus,
+        note: str | None,
+        client_action_id: UUID | None,
+        verdict: AlertVerdict | None = None,
     ) -> Alert:
         assert status in (AlertStatus.RESOLVED, AlertStatus.DISMISSED)
         dismissing = status is AlertStatus.DISMISSED
+        if verdict is not None and verdict not in (DISMISS_VERDICTS if dismissing else RESOLVE_VERDICTS):
+            allowed = "FALSE_ALARM, DUPLICATE or TEST" if dismissing else "CONFIRMED_THREAT"
+            raise ValidationFailed(
+                f"A {'dismissed' if dismissing else 'resolved'} alert's verdict must be {allowed}.",
+                code="INVALID_VERDICT",
+            )
         cleaned = _text(note, MAX_NOTE, "A reason" if dismissing else "The note", required=dismissing)
         alert = await self._open_alert(actor, alert_id, client_action_id)
         if alert is None:
             return await self._finish(alert_id)
-        await self._alerts.close(alert.id, status, actor.id, cleaned)
+        await self._alerts.close(alert.id, status, actor.id, cleaned, verdict, self._ml_feedback_days)
+        details: dict[str, object] = {"note_given": cleaned is not None}
+        if verdict is not None:
+            details["verdict"] = verdict.value
         await self._alerts.add_event(
             alert,
             actor.id,
             actor.role.value,
             status.value,
             status.value,
-            {"note_given": cleaned is not None},
+            details,
             client_action_id,
         )
         kind = "ALERT_DISMISSED" if dismissing else "ALERT_RESOLVED"
         guards = [r.guard_user_id for r in alert.recipients]
         await self._alerts.notify(alert, guards, kind, f"Alert {status.value.lower()}: {alert.camera_name}")
-        await self._audit.record(actor, f"ALERT_{status.value}", "ALERT", alert.id, {"from_status": alert.status.value})
+        audit: dict[str, object] = {"from_status": alert.status.value}
+        if verdict is not None:
+            audit["verdict"] = verdict.value
+        await self._audit.record(actor, f"ALERT_{status.value}", "ALERT", alert.id, audit)
         return await self._finish(alert.id)
 
 

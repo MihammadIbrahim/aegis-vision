@@ -564,8 +564,12 @@ async def test_nothing_is_created_before_the_code_is_verified(
     code_hash = one(
         owner_query, "SELECT code_hash FROM email_otp_challenges WHERE registration_id = %(r)s", r=registration_id
     )
-    settings = Settings(
-        database_url="x", platform_database_url="x", migration_database_url="x", jwt_secret_key=JWT_SECRET
+    settings = Settings(  # the app under test ignores backend/.env too (its OTP_SECRET_KEY would change the key)
+        database_url="x",
+        platform_database_url="x",
+        migration_database_url="x",
+        jwt_secret_key=JWT_SECRET,
+        _env_file=None,  # type: ignore[call-arg]
     )
     assert code_hash == HmacOtpCodec(derive_otp_key(settings)).hash_code(UUID(registration_id), code)
     for table in ("organization_registrations", "email_otp_challenges"):

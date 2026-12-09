@@ -21,6 +21,7 @@ class EvidenceResponse(BaseModel):
     alert_id: UUID | None
     camera_id: UUID | None = Field(description="None once the camera was removed; camera_name stays")
     camera_name: str
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID at that time (D-029)")
     covers_from: datetime
     covers_to: datetime
     media_type: str
@@ -51,6 +52,7 @@ class EvidenceResponse(BaseModel):
             alert_id=e.alert_id,
             camera_id=e.camera_id,
             camera_name=e.camera_name,
+            camera_code=e.camera_code,
             covers_from=e.covers_from,
             covers_to=e.covers_to,
             media_type=e.media_type,
@@ -111,3 +113,19 @@ class EvidenceDeleteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     current_password: str = Field(min_length=1, max_length=256)
+
+
+class PromoteAlertRequest(BaseModel):
+    """ "Save to Permanent Vault" (decision D-032)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    alert_id: UUID
+    kind: EvidenceKind = EvidenceKind.SNAPSHOT
+
+
+class PromoteAlertResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    created: bool = Field(description="false: the alert already had this kind of vault item, which is returned")
+    evidence: EvidenceResponse

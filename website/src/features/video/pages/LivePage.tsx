@@ -1,8 +1,9 @@
-import { LayoutGrid, RotateCw, X } from "lucide-react";
+import { LayoutGrid, RotateCw, ScanFace, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
-import { Button, EmptyState, ErrorState, LoadingState, PageHeader } from "../../../components/ui";
+import { Button, EmptyState, ErrorState, Field, FormDialog, LoadingState, PageHeader, PasswordInput, useToast } from "../../../components/ui";
 import { useAsync } from "../../../hooks/useAsync";
+import { aiConfig } from "../../ai-config/api";
 import { alerts, type Alert } from "../../alerts";
 import { CLOSED_STATUSES } from "../../alerts/types";
 import { LocationPicker, locations, NO_LOCATION, type LocationValue } from "../../locations";
@@ -19,10 +20,21 @@ type StateFilter = "" | CameraState;
 /** How long typing pauses before the camera search is sent. */
 export const SEARCH_DELAY_MS = 300;
 
+/** Known / Unknown recognition switched for some cameras (D-030): the cameras and the new state. */
+interface RecognitionChange {
+  cameraIds: string[];
+  on: boolean;
+  label: string;
+}
+
 /** Live CCTV monitoring: a 1×1 to 4×4 grid of the campus's cameras, search, location and status
  * filters, fullscreen for one camera, badges for each camera's open alerts, and (optionally) the AI
  * detections of each camera's vision worker drawn on the picture. Opening the page
- * (and a fullscreen view) is audited by the server. */
+ * (and a fullscreen view) is audited by the server.
+ *
+ * Known / Unknown recognition (D-030): a switch for all of the campus's cameras at once and one per camera. Each change
+ * is the camera's face-recognition AI feature (AI Configuration, with the user's password, D-028), so the platform,
+ * organization and campus must allow it; recognised members show only their Member ID on the picture. */
 export function LivePage() {
   const tree = useAsync(() => locations.tree(), []);
   const [location, setLocation] = useState<LocationValue>(NO_LOCATION);
@@ -33,6 +45,10 @@ export function LivePage() {
   const [showOverlay, setShowOverlay] = useState(true);
   const [text, setText] = useState("");
   const [q, setQ] = useState("");
+  const toast = useToast();
+  const ai = useAsync(() => aiConfig.get(), []);
+  const [change, setChange] = useState<RecognitionChange | null>(null);
+  const [password, setPassword] = useState("");
   useEffect(() => {
     const timer = window.setTimeout(() => setQ(text), SEARCH_DELAY_MS);
     return () => window.clearTimeout(timer);
@@ -71,6 +87,33 @@ export function LivePage() {
   const pages = Math.max(1, Math.ceil(cameras.length / perPage));
   const shown = cameras.slice(Math.min(page, pages - 1) * perPage, Math.min(page, pages - 1) * perPage + perPage);
   const online = (list.data ?? []).filter((c) => c.status.state === "ONLINE").length;
+  // Recognition: what the caller may switch on, and which assigned cameras have it (an unassigned camera has no AI).
+  const recognitionAvailable = Boolean(ai.data?.available_modules.includes("face_recognition"));
+  const recognitionOn = useMemo(
+    () => new Set((ai.data?.cameras ?? []).filter((c) => c.configured.face_recognition).map((c) => c.camera_id)),
+    [ai.data],
+  );
+  const assigned = (list.data ?? []).filter((c) => c.camera.assignment_status !== "UNASSIGNED").map((c) => c.camera.id);
+  const allOn = assigned.length > 0 && assigned.every((id) => recognitionOn.has(id));
+
+  async function applyChange() {
+    if (!change) return;
+    await aiConfig.bulk(change.cameraIds, change.on ? "ADD" : "REMOVE", { face_recognition: true }, password);
+    toast("success", `Known / Unknown recognition ${change.on ? "switched on" : "switched off"} for ${change.label}.`);
+    setChange(null);
+    setPassword("");
+    ai.reload();
+  }
+
+  function recognitionFor(item: MonitoredCamera) {
+    if (!ai.data || item.camera.assignment_status === "UNASSIGNED") return undefined;
+    const on = recognitionOn.has(item.camera.id);
+    return {
+      on,
+      available: recognitionAvailable,
+      onToggle: () => setChange({ cameraIds: [item.camera.id], on: !on, label: item.camera.display_name }),
+    };
+  }
   const offline = (list.data ?? []).filter((c) => c.status.state === "OFFLINE").length;
 
   async function openFullscreen(item: MonitoredCamera) {
@@ -113,6 +156,20 @@ export function LivePage() {
         <label className="checkbox small">
           <input type="checkbox" checked={showOverlay} onChange={(e) => setShowOverlay(e.target.checked)} /> AI detection overlay
         </label>
+        {ai.data && (
+          <label
+            className="checkbox small"
+            title={recognitionAvailable ? undefined : "Face recognition is switched off for this campus (AI Configuration) or by the platform"}
+          >
+            <input
+              type="checkbox"
+              checked={allOn}
+              disabled={!recognitionAvailable || assigned.length === 0}
+              onChange={() => setChange({ cameraIds: assigned, on: !allOn, label: `all ${assigned.length} camera(s)` })}
+            />
+            <ScanFace className="icon" aria-hidden="true" /> Known / Unknown recognition (all cameras)
+          </label>
+        )}
         <div className="actions" role="group" aria-label="Grid size">
           <LayoutGrid className="icon muted" aria-hidden="true" />
           {GRID_SIZES.map((n) => (
@@ -133,7 +190,13 @@ export function LivePage() {
           <div className={`live-grid cols-${size}`} role="list" aria-label="Live cameras">
             {shown.map((item) => (
               <div role="listitem" key={item.camera.id}>
-                <LiveTile item={item} alerts={alertsByCamera.get(item.camera.id)} onFullscreen={openFullscreen} showOverlay={showOverlay} />
+                <LiveTile
+                  item={item}
+                  alerts={alertsByCamera.get(item.camera.id)}
+                  onFullscreen={openFullscreen}
+                  showOverlay={showOverlay}
+                  recognition={recognitionFor(item)}
+                />
               </div>
             ))}
           </div>
@@ -160,8 +223,36 @@ export function LivePage() {
               Close
             </Button>
           </div>
-          <LiveTile item={fullscreen} alerts={alertsByCamera.get(fullscreen.camera.id)} interval={500} showOverlay={showOverlay} />
+          <LiveTile
+            item={fullscreen}
+            alerts={alertsByCamera.get(fullscreen.camera.id)}
+            interval={500}
+            showOverlay={showOverlay}
+            recognition={recognitionFor(fullscreen)}
+          />
         </div>
+      )}
+      {change && (
+        <FormDialog
+          title={`${change.on ? "Switch on" : "Switch off"} Known / Unknown recognition`}
+          submitLabel={change.on ? "Switch on" : "Switch off"}
+          onClose={() => {
+            setChange(null);
+            setPassword("");
+          }}
+          onSubmit={applyChange}
+          disabled={!password}
+        >
+          <p>
+            {change.on
+              ? `Recognised members will show only their Member ID on ${change.label}; everyone else shows UNKNOWN.`
+              : `${change.label} will stop recognising members.`}{" "}
+            AI changes need your password.
+          </p>
+          <Field label="Your password" required>
+            <PasswordInput value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" />
+          </Field>
+        </FormDialog>
       )}
     </section>
   );

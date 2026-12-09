@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from chatbot import dataset_builder
-from chatbot.formatting import approx_tokens, to_chatml
+from chatbot.formatting import approx_tokens, prompt_and_completion, to_chatml
 from data_utils.common import dump_config, load_config
 
 REQUIRED = {
@@ -58,6 +58,8 @@ def validate_config(config: dict[str, Any]) -> list[str]:
         problems.append("train.learning_rate must be positive and train.epochs at least 1")
     if abs(sum(config["dataset"]["mix"].values()) - 1) > 1e-6:
         problems.append("dataset.mix must sum to 1")
+    if not config["train"].get("completion_only_loss", True) or config["train"].get("packing", False):
+        problems.append("train.completion_only_loss must be true and train.packing false (loss on the answer only)")
     return problems
 
 
@@ -93,6 +95,13 @@ def prepare(config: dict[str, Any]) -> dict[str, Any]:
         "fits": longest <= limit,
         "sample": to_chatml(sample["messages"]),
     }
+
+
+def sft_columns(record: dict[str, Any]) -> dict[str, str]:
+    """The SFT columns of one dataset record: the ChatML prompt (ending with the assistant header) and the completion
+    (the assistant's answer and its end token), so ``completion_only_loss`` trains on the answer alone."""
+    prompt, completion = prompt_and_completion(record["messages"])
+    return {"prompt": prompt, "completion": completion}
 
 
 def _git_commit() -> str | None:
@@ -139,9 +148,9 @@ def train(config: dict[str, Any]) -> Path:  # pragma: no cover - needs a CUDA GP
     data = load_dataset(
         "json", data_files={"train": str(directory / "train.jsonl"), "validation": str(directory / "validation.jsonl")}
     )
-    data = data.map(
-        lambda r: {"messages": r["messages"]}, remove_columns=[c for c in data["train"].column_names if c != "messages"]
-    )
+    # Prompt/completion records: TRL masks the prompt (system prompt, tool catalogue, user turn), so both the training
+    # loss and eval_loss measure only the assistant's answer. A "messages" column would be trained end to end.
+    data = data.map(sft_columns, remove_columns=data["train"].column_names)
     args = SFTConfig(
         output_dir=str(run_dir / "checkpoints"),
         num_train_epochs=int(t["epochs"]),

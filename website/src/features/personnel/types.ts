@@ -24,6 +24,10 @@ export interface PersonnelBasic {
   start_date: string | null;
   end_date: string | null;
   assigned_location: AssignedLocation | null;
+  /** Sequential Member ID of an ACTIVE member (D-030); the Picture ID always equals it. */
+  member_number?: number | null;
+  member_id?: string | null;
+  picture_id?: number | null;
 }
 
 export interface DirectoryRow extends PersonnelBasic {
@@ -72,6 +76,10 @@ export interface PersonnelDetail {
   custom_attributes: Record<string, CustomValue>;
   location: LocationPath | null;
   has_photo: boolean;
+  /** Sequential Member ID of an ACTIVE member (D-030); the Picture ID always equals it. */
+  member_number?: number | null;
+  member_id?: string | null;
+  picture_id?: number | null;
   created_via: "MANUAL" | "IMPORT";
   import_batch_id: string | null;
   created_by: string | null;
@@ -139,4 +147,16 @@ export interface AuditEntry {
   actor_id: string | null;
   actor_name: string | null;
   details: Record<string, unknown>;
+}
+
+/** The counter at the top of the Personnel page (D-030). */
+export interface MemberSummary {
+  total_members: number;
+  last_used_id: number | null;
+  next_id: number;
+}
+
+export interface UnlockGrant {
+  unlock_token: string;
+  expires_at: string;
 }

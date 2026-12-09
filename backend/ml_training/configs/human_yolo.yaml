@@ -1,5 +1,11 @@
-# Person detection candidate — YOLO11 fine-tuned on CrowdHuman (full-body boxes).
-# The runtime uses the pretrained YOLOX-Tiny today (Apache-2.0); this run produces a candidate to compare.
+# Person detection — YOLO11 fine-tuned on one class, "person" (CrowdHuman full-body boxes, plus your own CCTV frames),
+# at 640×640. cv_inference serves it from <name>.onnx + <name>.manifest.json (CV_HUMAN_MANIFEST); the pretrained
+# YOLOX-Tiny stays the default and the fallback. Train → evaluate on val (person threshold by F1) → test → export:
+#   python -m training_scripts.train_human_detector prepare --config configs/human_yolo.yaml
+#   python -m training_scripts.train_human_detector train   --config configs/human_yolo.yaml device=0
+#   python -m export.export_to_onnx human --checkpoint experiments/runs/human_yolo11n/weights/best.pt \
+#       --out export/human-yolo11n --name human-yolo11n --version 1.0.0 --imgsz 640
+# The manifest carries the calibrated "score_person" threshold, letterbox 114, RGB, 1/255 and the SHA-256.
 task: human_detection
 name: human_yolo11n
 project: experiments/runs
@@ -40,3 +46,10 @@ sources:
     class_map: {person: person, fbox: person}
     keep_negatives: true
     respect_source_splits: true
+  # Your own CCTV frames (YOLO format, class 0 = person). Frames of one video stay in one split (sequence split).
+  # - path: datasets/raw/cctv_persons
+  #   format: yolo
+  #   source_names: [person]
+  #   class_map: {person: person}
+  #   respect_source_splits: false
+  #   sequence_window: 100

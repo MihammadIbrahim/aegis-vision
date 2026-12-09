@@ -11,7 +11,7 @@ decoder's predictions (parity check) and the unit tests.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -151,14 +151,18 @@ def evaluate_detections(
     class_names: Sequence[str],
     image_ids: Sequence[str],
     score_threshold: float = 0.25,
+    class_thresholds: Mapping[str, float] | None = None,
 ) -> DetectionReport:
     """``image_ids`` must list every evaluated image, so images without any truth count as
-    negatives (an FP on them is an alarm that a security team would have to investigate)."""
+    negatives (an FP on them is an alarm that a security team would have to investigate).
+    ``class_thresholds`` (calibrated per class on val) override ``score_threshold`` for their class, exactly as the
+    runtime applies them."""
     per_class: dict[str, ClassMetrics] = {}
+    thresholds = {name: float((class_thresholds or {}).get(name, score_threshold)) for name in class_names}
     for name in class_names:
         preds = [p for p in predictions if p.label == name]
         gts = [t for t in truths if t.label == name]
-        precision, recall, f1 = precision_recall_f1(preds, gts, score_threshold=score_threshold)
+        precision, recall, f1 = precision_recall_f1(preds, gts, score_threshold=thresholds[name])
         aps = [average_precision(preds, gts, iou) for iou in IOU_RANGE]
         per_class[name] = ClassMetrics(precision, recall, f1, aps[0], float(np.mean(aps)) if aps else 0.0, len(gts))
     present = [m for m in per_class.values() if m.support > 0]
@@ -166,9 +170,14 @@ def evaluate_detections(
     map50_95 = float(np.mean([m.ap50_95 for m in present])) if present else 0.0
     positive_images = {t.image_id for t in truths}
     negatives = [i for i in image_ids if i not in positive_images]
-    fp_images = {p.image_id for p in predictions if p.score >= score_threshold and p.image_id not in positive_images}
+    fp_images = {
+        p.image_id
+        for p in predictions
+        if p.score >= thresholds.get(p.label, score_threshold) and p.image_id not in positive_images
+    }
     rate = 1000.0 * len(fp_images) / len(negatives) if negatives else 0.0
-    return DetectionReport(per_class, map50, map50_95, score_threshold, len(negatives), len(fp_images), rate)
+    extra = {f"threshold_{name}": value for name, value in thresholds.items()} if class_thresholds else {}
+    return DetectionReport(per_class, map50, map50_95, score_threshold, len(negatives), len(fp_images), rate, extra)
 
 
 def best_threshold_by_f1(predictions: Sequence[Prediction], truths: Sequence[GroundTruth], *, label: str, candidates: Sequence[float] = tuple(np.round(np.arange(0.05, 0.96, 0.05), 2).tolist())) -> tuple[float, float]:

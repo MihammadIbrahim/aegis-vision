@@ -49,6 +49,11 @@ const EVENT_LABEL: Record<string, string> = {
   DISMISSED: "Dismissed",
 };
 
+/** The Camera ID people use (D-029); the internal ID only when the camera had none (unassigned). */
+export function cameraIdText(alert: { camera_code?: string | null; camera_id: string }): string {
+  return alert.camera_code ? `Camera ID ${alert.camera_code}` : `internal ID ${alert.camera_id.slice(0, 8)}…`;
+}
+
 export default function AlertDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const alertId = String(id);
@@ -109,7 +114,7 @@ export function AlertDetail({ alert }: { alert: AlertResponse }) {
           {mine && mine.reason !== "LOCATION" ? <Badge label={REASON_LABEL[mine.reason]} tone="info" /> : null}
         </View>
         <Text style={styles.type}>{ALERT_TYPE_LABEL[alert.alert_type]}</Text>
-        <Field label="Camera" value={`${alert.camera_name} (ID ${alert.camera_id.slice(0, 8)}…)`} />
+        <Field label="Camera" value={`${alert.camera_name} (${cameraIdText(alert)})`} />
         <Field label="Location" value={alertLocationText(alert.location)} />
         <Field label="Detected" value={`${formatDateTime(alert.detected_at)} · ${timeAgo(alert.detected_at)}`} />
         {alert.detection_count > 1 ? (

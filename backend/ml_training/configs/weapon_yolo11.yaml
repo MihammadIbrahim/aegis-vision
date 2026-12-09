@@ -47,7 +47,11 @@ eval:
   score_threshold: auto   # chosen on val by F1, then applied to test; or a number
   nms_iou: 0.6
 
-# Dataset: converted once by `prepare` into one YOLO layout with a deterministic split.
+# Dataset: converted once by `prepare` into one YOLO layout with a deterministic split. Output files are named
+# <tag>__<split>__<path>, so sources never overwrite each other. Frames are split by SEQUENCE (all frames of one video
+# in one split; see weapon_dataset.sequence_key): per source, `split_by: sequence|file`, `sequence_window` (frame
+# numbers grouped per window, default 100) and an optional `sequence_pattern` regex with a (?P<seq>...) group.
+# `prepare` writes <dataset_root>/data.yaml, which `train` uses unless `data:` names another file.
 classes: [handgun, knife]
 dataset_root: datasets/weapons_yolo
 split_ratios: [0.8, 0.1, 0.1]
@@ -68,6 +72,8 @@ sources:
     source_names: [gun, person]
     class_map: {gun: handgun}
     keep_negatives: true
+    split_by: sequence            # video frames: neighbouring frames never cross train/val/test
+    sequence_window: 100
   # Any Roboflow / CCTV weapon export in YOLO format with train/valid/test folders
   # - path: datasets/raw/cctv_weapons_roboflow
   #   format: yolo

@@ -20,6 +20,12 @@ export const staff = {
   updateGuard: (id: string, body: UpdateGuardBody) => api<StaffMember>(`/staff/guards/${id}`, { method: "PUT", json: body }),
   setGuardPassword: (id: string, body: SetGuardPasswordBody) =>
     api<void>(`/staff/guards/${id}/password`, { method: "PUT", json: body }),
+  /** Admins only: a Supervisor's full name, username and phone number (own password required). */
+  updateSupervisor: (id: string, body: UpdateGuardBody) =>
+    api<StaffMember>(`/staff/supervisors/${id}`, { method: "PUT", json: body }),
+  /** Admins only: the Supervisor's earlier sessions stop working. */
+  setSupervisorPassword: (id: string, body: SetGuardPasswordBody) =>
+    api<void>(`/staff/supervisors/${id}/password`, { method: "PUT", json: body }),
   deactivate: (id: string, body: StaffStatusBody) => api<StaffMember>(`/staff/${id}/deactivate`, { json: body }),
   reactivate: (id: string, body: StaffStatusBody) => api<StaffMember>(`/staff/${id}/reactivate`, { json: body }),
   /** PUT /locations/guard-assignments/{guard_id}: the Guard becomes Stationed (Guard ID, not the internal ID). */

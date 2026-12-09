@@ -41,7 +41,8 @@
         "android.permission.USE_FULL_SCREEN_INTENT",
         "android.permission.ACCESS_NOTIFICATION_POLICY"
       ],
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "googleServicesFile": "./google-services.json"
     },
     "plugins": [
       "expo-router",

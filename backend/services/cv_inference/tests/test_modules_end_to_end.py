@@ -106,7 +106,8 @@ class FakeIntake:
         body = json.loads(request.content)
         self.requests.append(body)
         required = {"camera_id", "detection_type", "confidence", "detected_at", "detection_id"}
-        if set(body) - required or not required <= set(body) or body["detection_type"] not in ("WEAPON", "FIGHT_VIOLENCE", "RESTRICTED_AREA"):
+        optional = {"snapshot_ref", "model_version", "bbox", "raw_label"}  # Core API's DetectionRequest (D-032)
+        if set(body) - required - optional or not required <= set(body) or body["detection_type"] not in ("WEAPON", "FIGHT_VIOLENCE", "RESTRICTED_AREA"):
             return httpx.Response(422, json={"detail": "invalid", "code": "VALIDATION_ERROR"})
         outcome = "DUPLICATE" if body["detection_id"] in self.seen else "CREATED"
         alert_id = self.seen.setdefault(body["detection_id"], uuid4())

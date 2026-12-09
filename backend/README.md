@@ -3,6 +3,13 @@
 Status (2026-10-29): only **`services/core_api`** (FastAPI + PostgreSQL 16) has working code. The other
 services, `docker-compose.yml`, the Dockerfiles and `k8s/` are empty placeholders.
 
+**Latest (2026-12-08):**
+- **What's built:** `core_api`, `cv_inference`, `video_ingestion`, `storage_retention_daemon`, `ai_rag_and_agent`
+  and `ml_training`, up to decision **D-032**: the human-in-the-loop feedback loop, the 24-hour evidence staging
+  queue, chatbot thumbs and the offline ML export (migration 0038).
+- **What's still empty:** `docker-compose.yml`, the Dockerfiles and `k8s/`.
+- **Where to look:** `docs/decision_log.md` and `docs/implementation_log.md`.
+
 ## Documentation
 
 - **Overall:** `../../FYP_Documentation/` (requirements, page specifications, architecture).

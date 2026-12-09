@@ -6,6 +6,7 @@ import { Button, DataTable, ErrorState, Field, FormDialog, LoadingState, PageHea
 import { useAsync } from "../../../hooks/useAsync";
 import { formatDateTime } from "../../../lib/format";
 import { aiConfig, MODULE_KEYS, onlyKeys, SHORT_LABELS, type AiConfiguration, type CameraAi, type ModuleKey, type ModuleSet } from "../api";
+import { CameraIdLabel } from "../../cameras/components/CameraIdLabel";
 
 function ModulesDialog({
   title,
@@ -143,7 +144,7 @@ export function AiConfigurationPage() {
     c.org_blocked[k] ? "blocked for your organization by the platform" : !c.platform[k] ? "disabled by the platform" : "switched off for this campus";
 
   const columns: Column<CameraAi>[] = [
-    { key: "camera", header: "Camera", render: (x) => <div className="stack gap-0"><strong>{x.camera_name}</strong><span className="muted small">{x.location ?? "No location"}</span></div> },
+    { key: "camera", header: "Camera", render: (x) => <div className="stack gap-0"><strong>{x.camera_name}</strong><CameraIdLabel code={x.camera_code} id={x.camera_id} /><span className="muted small">{x.location ?? "No location"}</span></div> },
     { key: "stream", header: "Stream", render: (x) => <StatusBadge status={x.stream_state} /> },
     { key: "effective", header: "May run", render: (x) => <ModuleList set={x.effective} /> },
     {

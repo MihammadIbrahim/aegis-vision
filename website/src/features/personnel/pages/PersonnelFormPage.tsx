@@ -4,7 +4,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { ApiError } from "../../../api/client";
 import { locations, type BuildingNode } from "../../locations";
 import { personnel, type PersonnelBody } from "../api";
-import type { Category, CustomField, CustomValue, FieldDefinition, PersonnelDetail } from "../types";
+import type { Category, CustomField, CustomValue, FieldDefinition, MemberSummary, PersonnelDetail } from "../types";
 import { Button, ErrorState, Field, LoadingState, PageHeader, useToast } from "../../../components/ui";
 
 // The fields the form edits (the server validates the same rules as the import).
@@ -52,6 +52,12 @@ export function PersonnelFormPage() {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [saving, setSaving] = useState(false);
+  const [picture, setPicture] = useState<File | null>(null);
+  const [counter, setCounter] = useState<MemberSummary | null>(null);
+
+  useEffect(() => {
+    if (!id) personnel.summary().then(setCounter).catch(() => setCounter(null));
+  }, [id]);
 
   useEffect(() => {
     Promise.all([personnel.fields(), personnel.categories(), personnel.customFields(), locations.tree()])
@@ -109,9 +115,21 @@ export function PersonnelFormPage() {
       : null;
     try {
       const saved = editing && id ? await personnel.update(id, body) : await personnel.create(body);
+      if (!editing && picture) {
+        // The picture gets the member's Picture ID (always the same number as the Member ID).
+        try {
+          await personnel.uploadPhoto(saved.personnel.id, picture);
+        } catch (e) {
+          toast("error", `Registered, but the picture was not saved: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
       // Warnings never block saving; they are shown on the next page instead of delaying it.
       if (saved.warnings.length) toast("warning", `Saved with warnings: ${saved.warnings.map((w) => w.message).join(" ")}`);
-      else toast("success", editing ? "Changes saved." : "Person registered.");
+      else
+        toast(
+          "success",
+          editing ? "Changes saved." : `Member registered with Member ID ${saved.personnel.member_id ?? "—"} (Picture ID ${saved.personnel.member_id ?? "—"}).`,
+        );
       navigate(`/personnel/${saved.personnel.id}`);
     } catch (e) {
       if (e instanceof ApiError && e.errors.length) {
@@ -135,6 +153,13 @@ export function PersonnelFormPage() {
         description={
           <>
             Fields marked <span className="req">*</span> are required. The Personnel ID is created by the system.
+            {!editing && counter && (
+              <>
+                {" "}
+                This member gets Member ID <strong>{String(counter.next_id).padStart(2, "0")}</strong> automatically, and the
+                picture the same Picture ID.
+              </>
+            )}
           </>
         }
       />
@@ -223,6 +248,11 @@ export function PersonnelFormPage() {
           )}
           {fieldError("assigned_location")}
         </fieldset>
+        {!editing && (
+          <Field className="wide" label="Picture" hint="JPEG or PNG. Saved as the member's picture with the same ID as the Member ID.">
+            <input type="file" accept="image/jpeg,image/png" onChange={(e) => setPicture(e.target.files?.[0] ?? null)} />
+          </Field>
+        )}
         {applicable.length > 0 && (
           <fieldset className="wide">
             <legend>Additional fields</legend>

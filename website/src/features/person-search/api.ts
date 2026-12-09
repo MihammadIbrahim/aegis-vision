@@ -10,6 +10,8 @@ export interface Observation {
   id: string;
   camera_id: string;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   location: string | null;
   track_id: number;
   observed_at: string;
@@ -25,6 +27,8 @@ export interface Candidate {
   observation_id: string | null;
   camera_id: string | null;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   location: string | null;
   track_id: number | null;
   observed_at: string;
@@ -43,6 +47,8 @@ export interface Candidate {
 export interface Limitation {
   camera_id: string | null;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   issue: "CAMERA_OFFLINE" | "REID_OFF" | "NO_OBSERVATIONS";
   detail: string | null;
 }

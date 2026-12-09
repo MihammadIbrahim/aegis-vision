@@ -221,3 +221,36 @@ def test_the_chat_purge_calls_the_internal_route(monkeypatch) -> None:  # type: 
     )
     assert api.purge_chat_sessions() == 4
     assert seen == ["POST /api/v1/internal/assistant/purge-expired svc"]
+
+
+class SnapshotApi(FakeApi):
+    def __init__(self, error: bool = False) -> None:
+        super().__init__()
+        self.snapshot_calls = 0
+        self.error = error
+
+    def purge_alert_snapshots(self) -> int:
+        self.snapshot_calls += 1
+        if self.error:
+            from src.main import CoreApiError
+
+            raise CoreApiError("Core API answered 503.")
+        return 4
+
+
+def test_staging_snapshots_are_purged_only_when_due_and_failures_are_reported(tmp_path: Path) -> None:
+    """Decision D-032: the hourly purge is a Core API call; the daemon itself never touches snapshots or the vault."""
+    from src.main import run_once, snapshot_purge_due
+
+    settings = RetentionSettings(storage_root=tmp_path, service_token="t")  # type: ignore[arg-type]
+    assert settings.snapshot_purge_interval_seconds == 3600
+    api = SnapshotApi()
+    skipped = run_once(settings, api)  # type: ignore[arg-type]
+    assert api.snapshot_calls == 0 and skipped.alert_snapshots_expired == 0
+    done = run_once(settings, api, purge_snapshots=True)  # type: ignore[arg-type]
+    assert api.snapshot_calls == 1 and done.alert_snapshots_expired == 4 and done.errors == []
+    failed = run_once(settings, SnapshotApi(error=True), purge_snapshots=True)  # type: ignore[arg-type]
+    assert failed.alert_snapshots_expired == 0 and failed.chat_sessions_removed == 2
+    assert any("Alert snapshots" in e for e in failed.errors)
+    assert snapshot_purge_due(None, 10.0, 3600) and not snapshot_purge_due(10.0, 3609.0, 3600)
+    assert snapshot_purge_due(10.0, 3610.0, 3600)

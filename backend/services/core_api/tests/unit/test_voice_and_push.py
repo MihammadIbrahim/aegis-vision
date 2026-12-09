@@ -100,7 +100,7 @@ def _service_account() -> dict[str, str]:
     }
 
 
-async def test_fcm_sends_a_high_priority_alarm_notification_and_caches_the_access_token() -> None:
+async def test_fcm_sends_a_high_priority_notification_and_caches_the_access_token() -> None:
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -122,6 +122,31 @@ async def test_fcm_sends_a_high_priority_alarm_notification_and_caches_the_acces
     assert requests[1].headers["Authorization"] == "Bearer ya29.test"
     assertion = dict(x.split("=", 1) for x in requests[0].content.decode().split("&"))["assertion"]
     assert jwt.decode(assertion, options={"verify_signature": False})["scope"].endswith("firebase.messaging")
+
+
+async def test_fcm_sends_alert_alarms_as_high_priority_data_only_messages() -> None:
+    sent: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth.test":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 3600})
+        sent.append(json.loads(request.content)["message"])
+        return httpx.Response(200, json={"name": "projects/p/messages/2"})
+
+    sender = FcmPushSender(project_id="p", service_account=_service_account(), transport=httpx.MockTransport(handler))
+    alarm = message_for("ALERT_NEW", "n1", "a1", None, "WEAPON", "HIGH")
+    assert alarm.data_only
+    assert await sender.send("token-1", alarm) is PushOutcome.SENT
+    message = sent[0]
+    # No notification block anywhere: Android hands the message to the app even when it is killed.
+    assert "notification" not in message and "notification" not in message["android"]  # type: ignore[operator]
+    assert message["android"] == {"priority": "HIGH", "ttl": "300s"}
+    assert message["data"] == {
+        "kind": "ALERT_NEW", "notification_id": "n1", "alert_id": "a1", "alert_type": "WEAPON", "priority": "HIGH"
+    }  # fmt: skip
+    assert all(isinstance(v, str) for v in message["data"].values())  # type: ignore[attr-defined]
+    # Keys that would make the app's notification library show a second, silent copy are never sent.
+    assert not {"title", "message", "body"} & set(message["data"])  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -159,9 +184,18 @@ def test_push_texts_name_no_place_or_person() -> None:
         "ALERT_ASSISTANCE_BROADCAST",
         "INCIDENT_INVITED",
     ):
-        message = message_for(kind, "n1", "a1", None)
+        message = message_for(kind, "n1", "a1", None, "RESTRICTED_AREA", "STANDARD")
         assert message.data["kind"] == kind and message.data["alert_id"] == "a1" and "incident_id" not in message.data
         assert message.title and message.body and message.channel_id == "security-alarm"
+        alarm = kind != "INCIDENT_INVITED"
+        assert message.data_only is alarm
+        assert (message.data.get("alert_type"), message.data.get("priority")) == (
+            ("RESTRICTED_AREA", "STANDARD") if alarm else (None, None)
+        )
+    # A case-chat invitation stays an ordinary notification shown by Android.
+    invitation = message_for("INCIDENT_INVITED", "n2", None, "i1")
+    assert not invitation.data_only and invitation.data == {"kind": "INCIDENT_INVITED", "notification_id": "n2",
+                                                            "incident_id": "i1"}  # fmt: skip
 
 
 def test_voice_and_push_settings_must_be_complete() -> None:

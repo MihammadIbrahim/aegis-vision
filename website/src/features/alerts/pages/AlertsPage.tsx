@@ -11,6 +11,7 @@ import { LocationPicker, locations, NO_LOCATION, type LocationValue } from "../.
 import { alerts } from "../api";
 import { alertLocation, STATUS_OPTIONS, TYPE_OPTIONS } from "../labels";
 import type { Alert, AlertQuery } from "../types";
+import { CameraIdLabel } from "../../cameras/components/CameraIdLabel";
 
 const PAGE = 25;
 
@@ -84,7 +85,16 @@ export function AlertsPage() {
     },
     { key: "priority", header: "Priority", render: (a) => <StatusBadge status={a.priority} /> },
     { key: "status", header: "Status", render: (a) => <StatusBadge status={a.status} /> },
-    { key: "camera", header: "Camera", render: (a) => a.camera_name },
+    {
+      key: "camera",
+      header: "Camera",
+      render: (a) => (
+        <span className="stack" style={{ gap: 0 }}>
+          {a.camera_name}
+          <CameraIdLabel code={a.camera_code} id={a.camera_id} />
+        </span>
+      ),
+    },
     { key: "location", header: "Location", render: (a) => alertLocation(a) },
     {
       key: "guards",

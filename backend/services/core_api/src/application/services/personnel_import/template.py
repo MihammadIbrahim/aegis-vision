@@ -22,7 +22,7 @@ from openpyxl.styles import Font, PatternFill  # type: ignore[import-untyped]
 from openpyxl.utils import get_column_letter  # type: ignore[import-untyped]
 from openpyxl.worksheet.datavalidation import DataValidation  # type: ignore[import-untyped]
 
-from src.application.services.personnel_import.mapping import LOCATION_TARGETS
+from src.application.services.personnel_import.mapping import LOCATION_TARGETS, MEMBER_LABEL, MEMBER_TARGET
 from src.domain.entities.personnel import (
     CANONICAL_FIELDS,
     FIELDS_BY_KEY,
@@ -86,6 +86,16 @@ def template_columns(custom_fields: Sequence[CustomField]) -> list[tuple[str, st
                 columns.append((target, label, False, "Optional: exact name of a building, floor or area here."))
             continue
         columns.append((definition.key, definition.label, definition.always_required, definition.help))
+    columns.append(
+        (
+            MEMBER_TARGET,
+            MEMBER_LABEL,
+            False,
+            "Optional: each row's Member ID, in order from the next free ID shown on the Personnel page (for "
+            "example 12, 13, 14 when 11 are used). Empty cells get that number automatically. Pictures uploaded "
+            "with the sheet are matched by it: 12.jpg belongs to Member ID 12.",
+        )
+    )
     for field in custom_fields:
         if field.is_active:
             columns.append(
@@ -152,6 +162,10 @@ def build_template(categories: Sequence[PersonnelCategory], custom_fields: Seque
         ("5. Do not use formulas; type the values. Formulas are refused.",),
         ("6. Institutional ID and Email Address must be unique in this campus and in the file.",),
         ("7. The Personnel ID (PSN-...) is created by the system. Do not add organization or campus IDs.",),
+        (
+            "7a. Member ID: rows are numbered in order from the next free ID; fill the column only to check it. "
+            "To import pictures too, upload them with this sheet, each named after its Member ID (12.jpg).",
+        ),
         (
             "8. All or nothing: if any row has a blocking error, NO rows are imported. You get a copy of the file "
             "with every problem marked; fix it and upload it again.",

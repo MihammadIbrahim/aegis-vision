@@ -42,6 +42,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from operations_smoke import Org, detect
+from camera_flow import place
 from personnel_smoke import PASSWORD, Api, check, code_for, results
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -269,7 +270,7 @@ def main() -> int:
     api.call("PUT", f"/locations/guard-assignments/{g1['guard_id']}", where, sup)
     guard1 = org.guard_sign_in(g1["guard_id"], g1_email, "STATIONED")
     guard2 = org.guard_sign_in(g2["guard_id"], g2_email, "STANDBY")
-    _, cam = api.call("POST", "/cameras", {"display_name": "Gate Camera", "connection_type": "RTSP", "location": where}, sup)
+    cam = place(api, sup, "Gate Camera", where)  # D-029: register, Generate ID → Assign
     north = second_campus(api, org, args.outbox)
     check(bool(sup and guard1 and guard2 and north), "Admin, Supervisor, two Guards and a second campus's Admin sign in")
     s, offered = api.call("GET", "/realtime/status", token=sup)

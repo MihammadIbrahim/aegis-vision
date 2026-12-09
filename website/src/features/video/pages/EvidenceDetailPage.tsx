@@ -13,6 +13,7 @@ import { DeleteEvidenceDialog } from "../components/DeleteEvidenceDialog";
 import { CaseSelect, parseTags, TagsField, tagsProblem } from "../components/EvidenceFields";
 import { formatBytes } from "../labels";
 import type { EvidenceItem } from "../types";
+import { cameraIdText } from "../../cameras/components/CameraIdLabel";
 
 /** The media is fetched with the session token and shown from an object URL (each fetch is an
  * audited view). */
@@ -139,7 +140,7 @@ export function EvidenceDetailPage() {
             <StatusBadge status={e.kind} /> {e.title}
           </>
         }
-        description={`${e.camera_name} · covers ${formatDateTime(e.covers_from)}${e.kind === "CLIP" ? ` to ${formatDateTime(e.covers_to)}` : ""}`}
+        description={`${e.camera_name}${e.camera_code || e.camera_id ? ` (${cameraIdText(e.camera_code, e.camera_id)})` : ""} · covers ${formatDateTime(e.covers_from)}${e.kind === "CLIP" ? ` to ${formatDateTime(e.covers_to)}` : ""}`}
         actions={
           admin && (
             <Button variant="danger" icon={Trash2} onClick={() => setDeleting(true)}>

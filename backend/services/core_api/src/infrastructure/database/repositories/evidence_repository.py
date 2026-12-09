@@ -13,7 +13,8 @@ _COLUMNS = """e.id, e.organization_id, e.campus_id, e.kind, e.title, e.notes, e.
        e.camera_id, e.camera_name, e.covers_from, e.covers_to, e.relative_path, e.media_type, e.size_bytes, e.sha256,
        e.saved_by, e.saved_by_name, e.saved_at, e.updated_at, e.tags, e.incident_id,
        (SELECT i.number FROM incidents i WHERE i.id = e.incident_id) AS incident_number,
-       e.building_id, e.floor_id, e.area_id, e.building_name, e.floor_name, e.area_name"""
+       e.building_id, e.floor_id, e.area_id, e.building_name, e.floor_name, e.area_name,
+       app_camera_code_at(e.camera_id, e.saved_at) AS camera_code, e.promoted_from_alert"""
 _SCOPE = "e.organization_id = :org AND e.campus_id = :campus"
 _UUIDS = (
     "id", "org", "campus", "alert_id", "camera_id", "saved_by", "building_id", "floor_id", "area_id", "incident_id"
@@ -68,6 +69,8 @@ def _item(r: Any) -> EvidenceItem:
         floor_id=r.floor_id,
         area_id=r.area_id,
         location_label=" › ".join(p for p in (r.building_name, r.floor_name, r.area_name) if p) or None,
+        camera_code=r.camera_code,
+        promoted_from_alert=bool(r.promoted_from_alert),
     )
 
 
@@ -156,15 +159,16 @@ class SqlEvidenceRepository:
             "saved_by": item.saved_by,
             "saved_by_name": item.saved_by_name,
             "tags": list(item.tags),
+            "promoted": item.promoted_from_alert,
         }
         await self._session.execute(
             _sql(
                 "INSERT INTO evidence_items (id, organization_id, campus_id, kind, title, notes, investigation_ref, "
                 "source, alert_id, camera_id, camera_name, covers_from, covers_to, relative_path, media_type, "
-                "size_bytes, sha256, saved_by, saved_by_name, tags) VALUES (:id, :org, :campus, :kind, :title, :notes, "
-                ":investigation_ref, :source, :alert_id, :camera_id, :camera_name, :covers_from, :covers_to, "
-                ":relative_path, :media_type, :size_bytes, "
-                ":sha256, :saved_by, :saved_by_name, :tags)",
+                "size_bytes, sha256, saved_by, saved_by_name, tags, promoted_from_alert) "
+                "VALUES (:id, :org, :campus, :kind, :title, :notes, :investigation_ref, :source, :alert_id, "
+                ":camera_id, :camera_name, :covers_from, :covers_to, :relative_path, :media_type, :size_bytes, "
+                ":sha256, :saved_by, :saved_by_name, :tags, :promoted)",
                 params,
             ),
             params,
@@ -214,6 +218,30 @@ class SqlEvidenceRepository:
             )
         ).first()
         return row is not None
+
+    async def lock_alert_promotion(self, alert_id: UUID, kind: EvidenceKind) -> None:
+        """Serializes "Save to Permanent Vault" for one alert and kind until the transaction ends (D-032)."""
+        await self._session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 32))"),
+            {"key": f"evidence-promote:{alert_id}:{kind.value}"},
+        )
+
+    async def alert_item(
+        self, alert_id: UUID, kind: EvidenceKind, organization_id: UUID, campus_id: UUID
+    ) -> EvidenceItem | None:
+        """The vault item of this kind already saved from the alert (a promotion first), if any."""
+        params = {"alert_id": alert_id, "org": organization_id, "campus": campus_id, "kind": kind.value}
+        row = (
+            await self._session.execute(
+                _sql(
+                    f"SELECT {_COLUMNS} FROM evidence_items e WHERE {_SCOPE} AND e.alert_id = :alert_id "
+                    "AND e.kind = :kind ORDER BY e.promoted_from_alert DESC, e.saved_at, e.id LIMIT 1",
+                    params,
+                ),
+                params,
+            )
+        ).first()
+        return None if row is None else _item(row)
 
     async def alert_source(self, alert_id: UUID, organization_id: UUID, campus_id: UUID) -> AlertSource | None:
         params = {"id": alert_id, "org": organization_id, "campus": campus_id}

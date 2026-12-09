@@ -1,8 +1,21 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { getToken, onUnauthorized, setToken } from "../api/client";
+import { api, getToken, onUnauthorized, setToken } from "../api/client";
+import { setDisplayPreferences, type DisplayPreferences } from "../lib/format";
+import { clearUnlock } from "../lib/personnelUnlock";
 import { auth } from "./api";
 import type { Session } from "../api/types";
+
+/** The organization's date / time preferences (Organization Settings), loaded with the session so every page
+ * formats dates with them from its first render. Without them (or on failure) the browser's own format is used. */
+async function loadDisplayPreferences(me: Session): Promise<void> {
+  if (me.role !== "ADMIN" && me.role !== "SUPERVISOR") return;
+  try {
+    setDisplayPreferences(await api<DisplayPreferences>("/organization/preferences"));
+  } catch {
+    setDisplayPreferences(null);
+  }
+}
 
 /** Why a session ended without the user signing out (shown on the sign-in page). */
 export interface SignOutNotice {
@@ -55,6 +68,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setToken(null);
     setSession(null);
+    setDisplayPreferences(null);
+    clearUnlock(); // the Personnel page unlock ends with the session (D-030)
     setNotice(noticeFor(typeof code === "string" ? code : undefined));
   }, []);
 
@@ -71,7 +86,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (getToken()) {
       auth
         .me()
-        .then(setSession)
+        .then(async (me) => {
+          await loadDisplayPreferences(me);
+          setSession(me);
+        })
         .catch(signOut)
         .finally(() => setLoading(false));
     }
@@ -81,6 +99,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signIn = useCallback(async (token: string) => {
     setToken(token);
     const me = await auth.me();
+    await loadDisplayPreferences(me);
     setSession(me);
     setNotice(null);
     return me;

@@ -18,10 +18,17 @@ export function NotificationsPage() {
   const navigate = useNavigate();
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [kind, setKind] = useState("");
-  const list = useAsync(() => notifications.list(unreadOnly, LIMIT), [unreadOnly]);
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  // Type and dates are filtered by the server (whole days in the organization's time zone).
+  const list = useAsync(
+    () => notifications.list(unreadOnly, LIMIT, { kind, date_from: dateFrom, date_to: dateTo }),
+    [unreadOnly, kind, dateFrom, dateTo],
+  );
   useLiveRefresh(list.reload, (e) => e.event === "notification");
   const [busy, setBusy] = useState<string | null>(null);
-  const items = (list.data ?? []).filter((n) => !kind || n.kind === kind);
+  const items = list.data ?? [];
+  const filtered = Boolean(kind || dateFrom || dateTo);
   const anyUnread = (list.data ?? []).some((n) => !n.read_at);
 
   async function markRead(n: AppNotification) {
@@ -91,13 +98,31 @@ export function NotificationsPage() {
             </option>
           ))}
         </select>
+        <label className="small">
+          From <input type="date" aria-label="From date" value={dateFrom} max={dateTo || undefined} onChange={(e) => setDateFrom(e.target.value)} />
+        </label>
+        <label className="small">
+          To <input type="date" aria-label="To date" value={dateTo} min={dateFrom || undefined} onChange={(e) => setDateTo(e.target.value)} />
+        </label>
+        {filtered && (
+          <Button
+            variant="ghost"
+            onClick={() => {
+              setKind("");
+              setDateFrom("");
+              setDateTo("");
+            }}
+          >
+            Clear
+          </Button>
+        )}
       </div>
       {list.error ? (
         <ErrorState error={list.error} onRetry={list.reload} />
       ) : list.loading && !list.data ? (
         <LoadingState />
       ) : items.length === 0 ? (
-        <EmptyState title={unreadOnly ? "No unread notifications." : "No notifications."} />
+        <EmptyState title={filtered ? "No notifications match." : unreadOnly ? "No unread notifications." : "No notifications."} />
       ) : (
         <>
           <ul className="plain notification-list" aria-label="Notifications">

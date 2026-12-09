@@ -53,7 +53,20 @@ function ValidityDialog({ grant, onClose, onSaved }: { grant: Grant; onClose: ()
 }
 
 /** Grants of a person or an area. Admins get change / revoke / history; Supervisors read only. */
-export function GrantList({ grants, admin, onChange, caption }: { grants: Grant[]; admin: boolean; onChange: () => void; caption: string }) {
+export function GrantList({
+  grants,
+  admin,
+  onChange,
+  caption,
+  onSelectPerson,
+}: {
+  grants: Grant[];
+  admin: boolean;
+  onChange: () => void;
+  caption: string;
+  /** Opens the person's permissions and the access check (the people of an area's list). */
+  onSelectPerson?: (personnelId: string) => void;
+}) {
   const toast = useToast();
   const { confirm, dialog } = useConfirm();
   const [editing, setEditing] = useState<Grant | null>(null);
@@ -92,7 +105,13 @@ export function GrantList({ grants, admin, onChange, caption }: { grants: Grant[
       header: "Person",
       render: (g) => (
         <>
-          {g.personnel.full_name}
+          {onSelectPerson ? (
+            <button type="button" className="link" onClick={() => onSelectPerson(g.personnel.id)}>
+              {g.personnel.full_name}
+            </button>
+          ) : (
+            g.personnel.full_name
+          )}
           <div className="small mono">{g.personnel.personnel_id}</div>
         </>
       ),

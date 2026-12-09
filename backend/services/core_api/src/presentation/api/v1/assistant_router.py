@@ -8,6 +8,7 @@ GET    /assistant/sessions/{session_id}              the chat with its messages
 DELETE /assistant/sessions/{session_id}              clear / delete the chat (audited)
 POST   /assistant/sessions/{session_id}/messages     {content} → the question and the grounded answer (audited)
 POST   /assistant/incidents/{incident_id}/investigate  timeline, related events and gaps of a case in its chat
+PATCH  /assistant/messages/{message_id}/feedback     {feedback: UP | DOWN | null} on an own answer (D-032, audited)
 
 Admins and Supervisors of the campus (Supervisors: operational scope only); Guards 403 STAFF_ONLY; Super Admin
 tokens 403 SUPER_ADMIN_NOT_ALLOWED. Chats are private to their owner (Row-Level Security).
@@ -33,6 +34,7 @@ from src.application.dtos.assistant_dto import (
     AssistantStatusResponse,
     CapabilityResponse,
     CreateSessionRequest,
+    MessageFeedbackRequest,
     PurgeResponse,
     SendMessageRequest,
 )
@@ -141,6 +143,14 @@ async def investigate_incident(
     incident_id: UUID, actor: StaffDep, session: SessionDep, request: Request
 ) -> AssistantExchangeResponse:
     return _exchange(await _service(actor, session, request).investigate(incident_id))
+
+
+@router.patch("/messages/{message_id}/feedback", response_model=AssistantMessageResponse)
+async def message_feedback(
+    message_id: UUID, body: MessageFeedbackRequest, actor: StaffDep, session: SessionDep, request: Request
+) -> AssistantMessageResponse:
+    """The owner's thumbs on an answer, kept only for the offline export (no online learning)."""
+    return AssistantMessageResponse.of(await _service(actor, session, request).feedback(message_id, body.feedback))
 
 
 @internal_router.post("/purge-expired", response_model=PurgeResponse)

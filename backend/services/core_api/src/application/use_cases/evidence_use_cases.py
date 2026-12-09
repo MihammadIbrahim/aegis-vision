@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -60,6 +60,7 @@ EVIDENCE_SAVED = "EVIDENCE_SAVED"
 EVIDENCE_VIEWED = "EVIDENCE_VIEWED"
 EVIDENCE_UPDATED = "EVIDENCE_UPDATED"
 EVIDENCE_DELETED = "EVIDENCE_DELETED"
+EVIDENCE_PROMOTED = "EVIDENCE_PROMOTED"  # "Save to Permanent Vault" from the 24-hour staging queue (D-032)
 
 _FILE_NAMES = {EvidenceKind.CLIP: "clip.mp4", EvidenceKind.SNAPSHOT: "snapshot.jpg"}
 _MEDIA_TYPES = {EvidenceKind.CLIP: "video/mp4", EvidenceKind.SNAPSHOT: "image/jpeg"}
@@ -89,6 +90,25 @@ class IEvidenceLinker(Protocol):
     """Links saved evidence to an open case in the same transaction (Incidents, decision D-024)."""
 
     async def attach_evidence(self, actor: User, incident_id: UUID, evidence_id: UUID) -> None: ...
+
+
+class IStagingAlerts(Protocol):
+    async def staging(self, since: datetime, limit: int) -> list[Any]: ...
+
+
+class EvidenceStaging:
+    """The "Last 24 Hours" tab of the Evidence page (decision D-032): the campus's alerts of the staging period,
+    newest first, with whether each is already in the permanent vault and when its temporary snapshot expires.
+    Admins and Supervisors only (Row-Level Security keeps it to their campus)."""
+
+    def __init__(self, alerts: IStagingAlerts, *, hours: int) -> None:
+        self._alerts = alerts
+        self._hours = hours
+
+    async def list_alerts(self, actor: User, limit: int = 200) -> list[Any]:
+        ensure_camera_viewer(actor)
+        since = datetime.now(UTC) - timedelta(hours=self._hours)
+        return await self._alerts.staging(since, limit)
 
 
 class EvidenceVault:
@@ -142,6 +162,32 @@ class EvidenceVault:
     async def save_from_alert(
         self, actor: User, alert_id: UUID, kind: EvidenceKind, details: EvidenceDetails
     ) -> EvidenceItem:
+        return await self._save_alert(actor, alert_id, kind, details, promoted=False)
+
+    async def promote_alert(self, actor: User, alert_id: UUID, kind: EvidenceKind) -> tuple[EvidenceItem, bool]:
+        """"Save to Permanent Vault" (decision D-032). Idempotent: when the alert already has a vault item of
+        this kind (promoted or saved by hand), that item is returned and nothing is written; otherwise an
+        independent SHA-256-indexed copy is saved, so the temporary staging file may still expire after 24 h.
+        Returns ``(item, created)``; every promotion is audited as ``EVIDENCE_PROMOTED``."""
+        ensure_camera_viewer(actor)
+        await self._evidence.lock_alert_promotion(alert_id, kind)
+        existing = await self._evidence.alert_item(alert_id, kind, actor.organization_id, actor.campus_id)
+        if existing is not None:
+            await self._transaction.commit()
+            return existing, False
+        source = await self._evidence.alert_source(alert_id, actor.organization_id, actor.campus_id)
+        if source is None:
+            raise NotFound("Alert not found.")
+        when = source.detected_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+        label = source.alert_type.replace("_", " ").title()
+        title = f"{label} at {source.camera_name} — {when}"
+        details = EvidenceDetails(title=title[:200], notes="Saved from the 24-hour evidence staging queue.")
+        item = await self._save_alert(actor, alert_id, kind, details, promoted=True)
+        return item, True
+
+    async def _save_alert(
+        self, actor: User, alert_id: UUID, kind: EvidenceKind, details: EvidenceDetails, *, promoted: bool
+    ) -> EvidenceItem:
         ensure_camera_viewer(actor)
         source = await self._evidence.alert_source(alert_id, actor.organization_id, actor.campus_id)
         if source is None:
@@ -170,7 +216,12 @@ class EvidenceVault:
             source.camera_name,
             covers_from, covers_to, media,
         )  # fmt: skip
-        return await self._store(actor, item, {"alert_id": str(source.alert_id), "alert_type": source.alert_type})
+        metadata: dict[str, object] = {"alert_id": str(source.alert_id), "alert_type": source.alert_type}
+        if promoted:
+            item = replace(item, promoted_from_alert=True)
+            metadata["evidence_id"] = str(item.id)
+            return await self._store(actor, item, metadata, action=EVIDENCE_PROMOTED)
+        return await self._store(actor, item, metadata)
 
     async def save_from_playback(
         self,
@@ -463,12 +514,14 @@ class EvidenceVault:
             incident_id=details.incident_id,
         )
 
-    async def _store(self, actor: User, item: EvidenceItem, metadata: dict[str, object]) -> EvidenceItem:
+    async def _store(
+        self, actor: User, item: EvidenceItem, metadata: dict[str, object], *, action: str = EVIDENCE_SAVED
+    ) -> EvidenceItem:
         try:
             await self._evidence.add(item)
             await self._audit.record(
                 actor,
-                EVIDENCE_SAVED,
+                action,
                 "EVIDENCE",
                 item.id,
                 {"kind": item.kind.value, "source": item.source.value, **metadata},

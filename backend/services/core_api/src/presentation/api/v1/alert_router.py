@@ -62,6 +62,7 @@ from src.application.dtos.manual_report_dto import ManualReportRequest
 from src.application.use_cases.alert_use_cases import (
     AlertChat,
     AlertHandling,
+    AlertSnapshotCleanup,
     CloseAlert,
     EscalateAlert,
     GuardAlertAction,
@@ -70,7 +71,7 @@ from src.application.use_cases.alert_use_cases import (
 )
 from src.application.use_cases.manual_report_use_cases import SubmitManualReport
 from src.config.settings import Settings
-from src.domain.entities.alert import AlertStatus, GuardAction
+from src.domain.entities.alert import AlertStatus, AlertVerdict, GuardAction
 from src.domain.entities.alert_escalation import EscalationRequest
 from src.domain.entities.evidence import EvidenceKind
 from src.domain.entities.user import User
@@ -127,9 +128,15 @@ async def ingest_detection(
         detected_at=body.detected_at,
         detection_id=body.detection_id,
         snapshot_ref=body.snapshot_ref,
+        model_version=body.model_version,
+        bbox=None if body.bbox is None else body.bbox.model_dump(),
+        raw_label=body.raw_label,
     )
     result = await IngestDetection(
-        SqlAlertRepository(session), SqlTransaction(session), dedup_seconds=settings.alert_dedup_seconds
+        SqlAlertRepository(session),
+        SqlTransaction(session),
+        dedup_seconds=settings.alert_dedup_seconds,
+        snapshot_staging_seconds=settings.alert_snapshot_staging_hours * 3600,
     ).execute(detection)
     return DetectionResponse(alert_id=result.alert_id, outcome=result.outcome)  # type: ignore[arg-type]
 
@@ -246,6 +253,20 @@ async def escalate_overdue(
     return {"escalated": escalated}
 
 
+@internal_router.post("/alerts/purge-snapshots")
+async def purge_alert_snapshots(
+    request: Request, session: SessionDep, _: Annotated[None, Depends(require_service_token)]
+) -> dict[str, int]:
+    """The hourly staging cleanup (decision D-032): erases temporary detector snapshots past their 24-hour
+    deadline (and past any ML-review hold) and marks them expired. Never deletes an alert, event, recipient or
+    audit row, and never touches the evidence vault."""
+    settings = _settings(request)
+    cleaner = AlertSnapshotCleanup(SqlAlertOperations(session), request.app.state.media_storage)
+    report = await cleaner.run(default_seconds=settings.alert_snapshot_staging_hours * 3600)
+    await session.commit()
+    return {"expired": report.expired, "files_removed": report.files_removed, "failed": report.failed}
+
+
 @router.get("/{alert_id}/history", response_model=list[AlertEventResponse])
 async def alert_history(alert_id: UUID, actor: MemberDep, session: SessionDep) -> list[AlertEventResponse]:
     events = await ViewAlerts(SqlAlertRepository(session)).history(actor, alert_id)
@@ -315,21 +336,30 @@ def _staff_deps(session):  # type: ignore[no-untyped-def]
     return SqlAlertRepository(session), SqlOrganizationAuditLog(session), SqlTransaction(session)
 
 
+def _closer(session: AsyncSession, request: Request) -> CloseAlert:
+    days = _settings(request).alert_ml_feedback_retention_days
+    return CloseAlert(*_staff_deps(session), ml_feedback_days=days)
+
+
 @router.post("/{alert_id}/resolve", response_model=AlertResponse)
 async def resolve(
-    alert_id: UUID, actor: StaffDep, session: SessionDep, body: ResolveRequest | None = None
+    alert_id: UUID, request: Request, actor: StaffDep, session: SessionDep, body: ResolveRequest | None = None
 ) -> AlertResponse:
     body = body or ResolveRequest()
-    alert = await CloseAlert(*_staff_deps(session)).execute(
-        actor, alert_id, AlertStatus.RESOLVED, body.note, body.client_action_id
+    verdict = None if body.verdict is None else AlertVerdict(body.verdict)
+    alert = await _closer(session, request).execute(
+        actor, alert_id, AlertStatus.RESOLVED, body.note, body.client_action_id, verdict
     )
     return AlertResponse.of(alert)
 
 
 @router.post("/{alert_id}/dismiss", response_model=AlertResponse)
-async def dismiss(alert_id: UUID, body: DismissRequest, actor: StaffDep, session: SessionDep) -> AlertResponse:
-    alert = await CloseAlert(*_staff_deps(session)).execute(
-        actor, alert_id, AlertStatus.DISMISSED, body.reason, body.client_action_id
+async def dismiss(
+    alert_id: UUID, body: DismissRequest, request: Request, actor: StaffDep, session: SessionDep
+) -> AlertResponse:
+    verdict = None if body.verdict is None else AlertVerdict(body.verdict)
+    alert = await _closer(session, request).execute(
+        actor, alert_id, AlertStatus.DISMISSED, body.reason, body.client_action_id, verdict
     )
     return AlertResponse.of(alert)
 

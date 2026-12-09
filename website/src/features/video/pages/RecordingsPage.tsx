@@ -12,6 +12,7 @@ import { SegmentPlayer } from "../components/SegmentPlayer";
 import { TimelineBar } from "../components/TimelineBar";
 import { formatBytes, formatCountdown, formatDuration, formatRetention, formatSeconds } from "../labels";
 import type { RecordingSegment, StorageOverview } from "../types";
+import { CameraIdLabel, cameraIdText } from "../../cameras/components/CameraIdLabel";
 
 export function StoragePanel({ overview, onChange }: { overview: StorageOverview; onChange: () => void }) {
   const s = overview.storage;
@@ -92,7 +93,16 @@ export function RecordingsPage() {
   const storage = useAsync(() => recordings.retention(), []);
 
   const columns: Column<RecordingSegment>[] = [
-    { key: "camera", header: "Camera", render: (s) => <strong>{s.camera_name}</strong> },
+    {
+      key: "camera",
+      header: "Camera",
+      render: (s) => (
+        <span className="stack" style={{ gap: 0 }}>
+          <strong>{s.camera_name}</strong>
+          <CameraIdLabel code={s.camera_code} id={s.camera_id} />
+        </span>
+      ),
+    },
     { key: "start", header: "Start", render: (s) => formatDateTime(s.started_at) },
     {
       key: "play",
@@ -131,7 +141,7 @@ export function RecordingsPage() {
           <option value="">All cameras</option>
           {(data?.cameras ?? []).map((c) => (
             <option key={c.camera.id} value={c.camera.id}>
-              {c.camera.display_name}
+              {c.camera.display_name} ({cameraIdText(c.camera.camera_code, c.camera.id)})
             </option>
           ))}
         </select>

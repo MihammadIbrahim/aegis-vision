@@ -15,7 +15,7 @@ Parsers return ``(image path, person id, camera id)`` triples for the standard p
 ``holdout_identities`` carves a validation query/gallery out of the **training** identities, so the
 published test set is never used to pick epochs or thresholds.
 
-Training transforms: resize to 256×128, flip, pad-and-random-crop, colour jitter, CCTV photometric
+Training transforms: resize to 256×128 (OpenCV, ``resize_interpolation``: the runtime's rule), flip, pad-and-random-crop, colour jitter, CCTV photometric
 augmentation, ImageNet normalisation, Random Erasing. ``PKSampler`` builds batches of P identities ×
 K images each, which batch-hard triplet loss needs.
 """
@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import cv2
 import numpy as np
 import torch
 from PIL import Image
@@ -189,9 +190,32 @@ class _Albumentations:
         return Image.fromarray(self._tf(image=np.asarray(image))["image"])
 
 
+def resize_interpolation(src_w: int, src_h: int, dst_w: int, dst_h: int) -> int:
+    """The project's one resize rule for Re-ID crops, used in training, evaluation and both runtimes: area averaging
+    when the crop shrinks (no aliasing on large CCTV crops), bilinear when it grows. ``cv_inference`` uses the same
+    OpenCV calls; ``core_api`` (Pillow) uses BOX / BILINEAR, the Pillow equivalents."""
+    return cv2.INTER_AREA if dst_w * dst_h < src_w * src_h else cv2.INTER_LINEAR
+
+
+class CvResize:
+    """``T.Resize((height, width))`` replaced by OpenCV with ``resize_interpolation``, so the training crops are resized
+    exactly like the runtime's."""
+
+    def __init__(self, height: int, width: int) -> None:
+        self.height, self.width = height, width
+
+    def __call__(self, image: Image.Image) -> Image.Image:
+        array = np.asarray(image)
+        h, w = array.shape[:2]
+        if (w, h) == (self.width, self.height):
+            return image
+        flag = resize_interpolation(w, h, self.width, self.height)
+        return Image.fromarray(cv2.resize(array, (self.width, self.height), interpolation=flag))
+
+
 def train_transform(height: int = 256, width: int = 128, *, cctv: CctvAugmentConfig | None = CctvAugmentConfig(), random_erasing: float = 0.5) -> T.Compose:
     steps: list[object] = [
-        T.Resize((height, width), interpolation=T.InterpolationMode.BILINEAR),
+        CvResize(height, width),
         T.RandomHorizontalFlip(),
         T.Pad(10),
         T.RandomCrop((height, width)),
@@ -204,7 +228,7 @@ def train_transform(height: int = 256, width: int = 128, *, cctv: CctvAugmentCon
 
 
 def eval_transform(height: int = 256, width: int = 128) -> T.Compose:
-    return T.Compose([T.Resize((height, width)), T.ToTensor(), T.Normalize(IMAGENET_MEAN, IMAGENET_STD)])
+    return T.Compose([CvResize(height, width), T.ToTensor(), T.Normalize(IMAGENET_MEAN, IMAGENET_STD)])
 
 
 class ReidDataset(Dataset[tuple[torch.Tensor, int, int]]):

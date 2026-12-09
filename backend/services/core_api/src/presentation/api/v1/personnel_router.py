@@ -1,6 +1,13 @@
-"""Organization Personnel Management for the signed-in user's own campus (decision D-016).
+"""Organization Personnel Management (Members) for the signed-in Organization Admin's own campus (decisions D-016
+and D-030).
 
-Organization Admins (every write) and Supervisors (read-only, basic details); Guards: 403.
+Organization Admins only (Supervisors, Guards and Super Admin tokens: 403). Every route except ``/unlock`` and
+``/summary`` also needs the page unlock: header ``X-Personnel-Unlock`` from ``POST /personnel/unlock`` (403
+``PERSONNEL_LOCKED`` without it).
+
+POST   /personnel/unlock                   {current_password} → a short-lived unlock token for the page
+GET    /personnel/summary                  total_members, last_used_id, next_id (no unlock needed)
+DELETE /personnel/{id}                     remove a member: Member IDs after it move down by one (with Picture IDs)
 
 GET    /personnel/fields                   the canonical fields (required / optional, per category)
 GET    /personnel/categories               categories                       (Admins, Supervisors)
@@ -9,19 +16,21 @@ PUT    /personnel/categories/{id}          change a category                (Adm
 GET    /personnel/custom-fields            custom fields                    (Admins)
 POST   /personnel/custom-fields            add a custom field               (Admins)
 PUT    /personnel/custom-fields/{id}       change a custom field            (Admins)
-GET    /personnel                          directory: ?q= &category_id= &status= &department=
+GET    /personnel                          directory: ?q= (Member ID 11 / 011, PSN- code, name, Institutional ID,
+                                           email) &category_id= &status= &department=
                                            &designation= &area_id= &limit= &offset=
 POST   /personnel                          register a person                (Admins)
-GET    /personnel/{id}                     Admins: full record; Supervisors: basic details
+GET    /personnel/{id}                     the full record
 PUT    /personnel/{id}                     replace the details              (Admins)
 POST   /personnel/{id}/deactivate          deactivate (access is revoked)   (Admins)
 POST   /personnel/{id}/reactivate          reactivate                       (Admins)
 GET    /personnel/{id}/history             audit history                    (Admins)
 PUT    /personnel/{id}/photo               upload a JPEG/PNG photo          (Admins)
-GET    /personnel/{id}/photo               the photo                        (Admins; Supervisors 403)
+GET    /personnel/{id}/photo               the photo
 DELETE /personnel/{id}/photo               remove the photo                 (Admins)
 """
 
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -41,24 +50,26 @@ from src.application.dtos.personnel_dto import (
     DirectoryRowResponse,
     FieldDefinitionResponse,
     IssueResponse,
-    PersonnelBasicResponse,
+    MemberSummaryResponse,
     PersonnelDetailResponse,
     PersonnelRequest,
     PersonnelWriteResponse,
+    UnlockRequest,
+    UnlockResponse,
 )
 from src.application.use_cases.personnel_use_cases import (
     ChangePersonnelStatus,
     ManagePersonnelConfiguration,
     ManagePersonnelPhoto,
     RegisterPersonnel,
+    RemovePersonnel,
     UpdatePersonnel,
     ViewPersonnel,
 )
 from src.domain.entities.personnel import PersonnelFilter, PersonnelStatus
 from src.domain.entities.user import User
 from src.domain.exceptions.domain_errors import ValidationFailed
-from src.domain.services.permission_policy import ensure_personnel_viewer
-from src.domain.value_objects.enums import UserRole
+from src.domain.services.permission_policy import ensure_personnel_manager
 from src.infrastructure.database.repositories.area_access_repository import (
     SqlAreaAccessRepository,
 )
@@ -72,7 +83,9 @@ from src.infrastructure.database.repositories.personnel_repository import (
     SqlPersonnelRepository,
 )
 from src.infrastructure.database.unit_of_work import SqlTransaction
-from src.presentation.dependencies import OrganizationAdminDep, SessionDep, StaffDep
+from src.infrastructure.security.jwt import create_personnel_unlock_token
+from src.presentation.api.v1.storage_settings_router import password_confirmation
+from src.presentation.dependencies import OrganizationAdminDep, PersonnelAdminDep, SessionDep
 
 router = APIRouter(prefix="/personnel", tags=["Personnel"])
 
@@ -96,42 +109,69 @@ def _writer_deps(session, actor: User):  # type: ignore[no-untyped-def]
     )
 
 
+# --- Page unlock and the member counter (D-030; declared before /{personnel_id}) -----------------------------
+
+
+@router.post("/unlock", response_model=UnlockResponse)
+async def unlock(
+    body: UnlockRequest, request: Request, actor: OrganizationAdminDep, session: SessionDep
+) -> UnlockResponse:
+    """The Admin's own password again (with the sign-in lockout) unlocks the Personnel page for a short time."""
+    ensure_personnel_manager(actor)
+    await password_confirmation(actor, session, request).confirm(body.current_password)
+    settings = request.app.state.settings
+    now = datetime.now(UTC)
+    token = create_personnel_unlock_token(
+        actor.id,
+        secret=settings.jwt_secret_key.get_secret_value(),
+        algorithm=settings.jwt_algorithm,
+        expires_minutes=settings.personnel_unlock_minutes,
+        now=now,
+    )
+    return UnlockResponse(unlock_token=token, expires_at=now + timedelta(minutes=settings.personnel_unlock_minutes))
+
+
+@router.get("/summary", response_model=MemberSummaryResponse)
+async def summary(actor: OrganizationAdminDep, session: SessionDep) -> MemberSummaryResponse:
+    ensure_personnel_manager(actor)
+    return MemberSummaryResponse.of(await ViewPersonnel(_repo(session, actor)).members(actor))
+
+
 # --- Fields, categories, custom fields (declared before /{personnel_id}) ------------------------------------
 
 
 @router.get("/fields", response_model=list[FieldDefinitionResponse])
-async def fields(actor: StaffDep) -> list[FieldDefinitionResponse]:
-    ensure_personnel_viewer(actor)
+async def fields(actor: PersonnelAdminDep) -> list[FieldDefinitionResponse]:
     return FieldDefinitionResponse.all()
 
 
 @router.get("/categories", response_model=list[CategoryResponse])
-async def categories(actor: StaffDep, session: SessionDep) -> list[CategoryResponse]:
+async def categories(actor: PersonnelAdminDep, session: SessionDep) -> list[CategoryResponse]:
     return [CategoryResponse.of(c) for c in await _config(session, actor).categories(actor)]
 
 
 @router.post("/categories", status_code=status.HTTP_201_CREATED, response_model=CategoryResponse)
 async def add_category(
-    body: CategoryCreateRequest, actor: OrganizationAdminDep, session: SessionDep
+    body: CategoryCreateRequest, actor: PersonnelAdminDep, session: SessionDep
 ) -> CategoryResponse:
     return CategoryResponse.of(await _config(session, actor).create_category(actor, body.code, body.to_details()))
 
 
 @router.put("/categories/{category_id}", response_model=CategoryResponse)
 async def edit_category(
-    category_id: UUID, body: CategoryUpdateRequest, actor: OrganizationAdminDep, session: SessionDep
+    category_id: UUID, body: CategoryUpdateRequest, actor: PersonnelAdminDep, session: SessionDep
 ) -> CategoryResponse:
     return CategoryResponse.of(await _config(session, actor).update_category(actor, category_id, body.to_details()))
 
 
 @router.get("/custom-fields", response_model=list[CustomFieldResponse])
-async def custom_fields(actor: OrganizationAdminDep, session: SessionDep) -> list[CustomFieldResponse]:
+async def custom_fields(actor: PersonnelAdminDep, session: SessionDep) -> list[CustomFieldResponse]:
     return [CustomFieldResponse.of(f) for f in await _config(session, actor).custom_fields(actor)]
 
 
 @router.post("/custom-fields", status_code=status.HTTP_201_CREATED, response_model=CustomFieldResponse)
 async def add_custom_field(
-    body: CustomFieldCreateRequest, actor: OrganizationAdminDep, session: SessionDep
+    body: CustomFieldCreateRequest, actor: PersonnelAdminDep, session: SessionDep
 ) -> CustomFieldResponse:
     created = await _config(session, actor).create_custom_field(actor, body.key, body.field_type, body.to_details())
     return CustomFieldResponse.of(created)
@@ -139,7 +179,7 @@ async def add_custom_field(
 
 @router.put("/custom-fields/{field_id}", response_model=CustomFieldResponse)
 async def edit_custom_field(
-    field_id: UUID, body: CustomFieldUpdateRequest, actor: OrganizationAdminDep, session: SessionDep
+    field_id: UUID, body: CustomFieldUpdateRequest, actor: PersonnelAdminDep, session: SessionDep
 ) -> CustomFieldResponse:
     return CustomFieldResponse.of(await _config(session, actor).update_custom_field(actor, field_id, body.to_details()))
 
@@ -149,7 +189,7 @@ async def edit_custom_field(
 
 @router.get("", response_model=DirectoryResponse)
 async def directory(
-    actor: StaffDep,
+    actor: PersonnelAdminDep,
     session: SessionDep,
     q: Annotated[
         str | None, Query(max_length=200, description="Name, Personnel ID, Institutional ID; email (Admins)")
@@ -184,23 +224,33 @@ def _write_response(result) -> PersonnelWriteResponse:  # type: ignore[no-untype
 
 
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=PersonnelWriteResponse)
-async def register(body: PersonnelRequest, actor: OrganizationAdminDep, session: SessionDep) -> PersonnelWriteResponse:
+async def register(body: PersonnelRequest, actor: PersonnelAdminDep, session: SessionDep) -> PersonnelWriteResponse:
     return _write_response(await RegisterPersonnel(*_writer_deps(session, actor)).execute(actor, body.to_input()))
 
 
-@router.get("/{personnel_id}", response_model=PersonnelDetailResponse | PersonnelBasicResponse)
-async def details(
-    personnel_id: UUID, actor: StaffDep, session: SessionDep
-) -> PersonnelDetailResponse | PersonnelBasicResponse:
-    view = ViewPersonnel(_repo(session, actor))
-    if actor.role is UserRole.ADMIN:
-        return PersonnelDetailResponse.of(await view.details(actor, personnel_id))
-    return PersonnelBasicResponse.of(await view.summary(actor, personnel_id))
+@router.get("/{personnel_id}", response_model=PersonnelDetailResponse)
+async def details(personnel_id: UUID, actor: PersonnelAdminDep, session: SessionDep) -> PersonnelDetailResponse:
+    return PersonnelDetailResponse.of(await ViewPersonnel(_repo(session, actor)).details(actor, personnel_id))
+
+
+@router.delete("/{personnel_id}", response_model=MemberSummaryResponse)
+async def remove(
+    personnel_id: UUID, request: Request, actor: PersonnelAdminDep, session: SessionDep
+) -> MemberSummaryResponse:
+    """Removes a member; every later Member ID (and Picture ID) moves down by one. Returns the new counter."""
+    use_case = RemovePersonnel(
+        _repo(session, actor),
+        SqlAreaAccessRepository(session, actor.organization_id, actor.campus_id),
+        request.app.state.media_storage,
+        SqlOrganizationAuditLog(session),
+        SqlTransaction(session),
+    )
+    return MemberSummaryResponse.of(await use_case.execute(actor, personnel_id))
 
 
 @router.put("/{personnel_id}", response_model=PersonnelWriteResponse)
 async def edit(
-    personnel_id: UUID, body: PersonnelRequest, actor: OrganizationAdminDep, session: SessionDep
+    personnel_id: UUID, body: PersonnelRequest, actor: PersonnelAdminDep, session: SessionDep
 ) -> PersonnelWriteResponse:
     use_case = UpdatePersonnel(*_writer_deps(session, actor))
     return _write_response(await use_case.execute(actor, personnel_id, body.to_input()))
@@ -217,19 +267,19 @@ def _status(session, actor: User) -> ChangePersonnelStatus:  # type: ignore[no-u
 
 @router.post("/{personnel_id}/deactivate", response_model=PersonnelDetailResponse)
 async def deactivate(
-    personnel_id: UUID, actor: OrganizationAdminDep, session: SessionDep, body: DeactivateRequest | None = None
+    personnel_id: UUID, actor: PersonnelAdminDep, session: SessionDep, body: DeactivateRequest | None = None
 ) -> PersonnelDetailResponse:
     person = await _status(session, actor).deactivate(actor, personnel_id, None if body is None else body.reason)
     return PersonnelDetailResponse.of(person)
 
 
 @router.post("/{personnel_id}/reactivate", response_model=PersonnelDetailResponse)
-async def reactivate(personnel_id: UUID, actor: OrganizationAdminDep, session: SessionDep) -> PersonnelDetailResponse:
+async def reactivate(personnel_id: UUID, actor: PersonnelAdminDep, session: SessionDep) -> PersonnelDetailResponse:
     return PersonnelDetailResponse.of(await _status(session, actor).reactivate(actor, personnel_id))
 
 
 @router.get("/{personnel_id}/history", response_model=list[AuditEntryResponse])
-async def history(personnel_id: UUID, actor: OrganizationAdminDep, session: SessionDep) -> list[AuditEntryResponse]:
+async def history(personnel_id: UUID, actor: PersonnelAdminDep, session: SessionDep) -> list[AuditEntryResponse]:
     return [AuditEntryResponse.of(e) for e in await ViewPersonnel(_repo(session, actor)).history(actor, personnel_id)]
 
 
@@ -247,7 +297,7 @@ def _photo(request: Request, session, actor: User) -> ManagePersonnelPhoto:  # t
 async def upload_photo(
     personnel_id: UUID,
     request: Request,
-    actor: OrganizationAdminDep,
+    actor: PersonnelAdminDep,
     session: SessionDep,
     file: Annotated[UploadFile, File()],
 ) -> PersonnelDetailResponse:
@@ -259,7 +309,7 @@ async def upload_photo(
 
 
 @router.get("/{personnel_id}/photo")
-async def photo(personnel_id: UUID, request: Request, actor: StaffDep, session: SessionDep) -> Response:
+async def photo(personnel_id: UUID, request: Request, actor: PersonnelAdminDep, session: SessionDep) -> Response:
     data, content_type = await ViewPersonnel(_repo(session, actor), request.app.state.media_storage).photo(
         actor, personnel_id
     )
@@ -267,5 +317,5 @@ async def photo(personnel_id: UUID, request: Request, actor: StaffDep, session: 
 
 
 @router.delete("/{personnel_id}/photo", status_code=status.HTTP_204_NO_CONTENT)
-async def remove_photo(personnel_id: UUID, request: Request, actor: OrganizationAdminDep, session: SessionDep) -> None:
+async def remove_photo(personnel_id: UUID, request: Request, actor: PersonnelAdminDep, session: SessionDep) -> None:
     await _photo(request, session, actor).remove(actor, personnel_id)

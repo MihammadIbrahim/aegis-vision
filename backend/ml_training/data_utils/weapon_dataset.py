@@ -19,8 +19,15 @@ Class names are **mapped** through ``class_map`` in the config (dataset label �
 "pistol" and "handgun" from different datasets become one class, and classes outside the map (e.g.
 "wallet", "card" in Sohas) are dropped or kept as negatives.
 
-Splitting is by a hash of the file name (``common.stable_split``), so the same image always lands in
-the same split, and the test split is never used for training or model selection.
+Splitting is by **sequence**, not by frame (``sequence_key``): frames cut from one video (``clip7_frame_0012``,
+``clip7_frame_0013`` …, or the same folder) are grouped, and each group is hashed into one split
+(``common.stable_split``), so near-identical neighbouring frames never sit in train and test at once. Pure frame
+numbers are grouped in windows of ``sequence_window`` consecutive numbers. A source's own train/val/test folders are
+kept when ``respect_source_splits`` is on. The test split is never used for training or model selection.
+
+Output names are ``<source tag>__<split>__<path inside the source>``, so two datasets that both ship ``0001.jpg`` can
+never overwrite each other's image or label file; a name collision inside one conversion is an error, never a silent
+overwrite.
 
 Licences: each dataset's licence and citation are listed in ``datasets/README.md``; nothing is
 downloaded by this module.
@@ -29,6 +36,7 @@ downloaded by this module.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
@@ -192,6 +200,50 @@ class ConversionReport:
         return {"images": self.images, "boxes": self.boxes, "negatives": self.negatives, "dropped_labels": self.dropped_labels}
 
 
+_LAYOUT_DIRS = {"images", "labels", "annotations", "annotation", "jpegimages", "train", "training", "val", "valid",
+                "validation", "test"}
+_TRAILING_NUMBER = re.compile(r"^(?P<prefix>.*?)(?P<number>\d+)$")
+SplitBy = Literal["sequence", "file"]
+
+
+def slug(text: str) -> str:
+    """A file-name-safe tag: letters, digits, ``-``, ``.`` and single ``_`` (``__`` is the name separator)."""
+    cleaned = re.sub(r"_{2,}", "_", re.sub(r"[^A-Za-z0-9._-]+", "-", text)).strip("-._")
+    return cleaned or "source"
+
+
+def relative_name(path: Path, root: Path | None) -> Path:
+    """``path`` relative to the source root when it lies inside it (else just its name)."""
+    if root is not None:
+        try:
+            return path.resolve().relative_to(root.resolve())
+        except ValueError:
+            pass
+    return Path(path.name)
+
+
+def sequence_key(relative: Path, *, window: int = 100, pattern: str | None = None) -> str:
+    """The video / sequence a frame belongs to, used as the split unit.
+
+    * ``pattern``: a regular expression with a named group ``seq`` matched against the relative path (e.g.
+      ``r"(?P<seq>[^/]+)/frame_\\d+"``); the match is the key.
+    * otherwise: the folders inside the source (layout folders such as ``images`` or ``train`` ignored), plus the file
+      stem with its trailing frame number replaced by ``number // window``. ``clip7_frame_0012`` and
+      ``clip7_frame_0013`` share a key; ``0001`` … ``0099`` share one; a stem without a trailing number is its own key.
+    """
+    text = relative.as_posix()
+    if pattern:
+        match = re.search(pattern, text)
+        if match and match.groupdict().get("seq"):
+            return match.group("seq")
+    folders = [part for part in relative.parent.parts if part.lower() not in _LAYOUT_DIRS]
+    stem = relative.stem
+    found = _TRAILING_NUMBER.match(stem)
+    if found:
+        stem = f"{found.group('prefix')}#{int(found.group('number')) // max(1, window)}"
+    return "/".join([*folders, stem])
+
+
 def write_yolo_dataset(
     items: Iterable[AnnotatedImage],
     out_root: Path,
@@ -203,22 +255,37 @@ def write_yolo_dataset(
     keep_negatives: bool = True,
     link: bool = True,
     respect_source_splits: bool = True,
+    source_tag: str = "src",
+    source_root: Path | None = None,
+    split_by: SplitBy = "sequence",
+    sequence_window: int = 100,
+    sequence_pattern: str | None = None,
 ) -> ConversionReport:
     """Writes the YOLO layout and ``data.yaml``. ``class_map`` maps source labels to project class
-    names (anything not in it is dropped; an image left without boxes becomes a negative)."""
+    names (anything not in it is dropped; an image left without boxes becomes a negative).
+
+    Files are named ``<source_tag>__<split>__<path inside source_root>``; ``split_by="sequence"`` (default) keeps every
+    frame of one video / sequence in one split (see ``sequence_key``)."""
+    if split_by not in ("sequence", "file"):
+        raise ValueError("split_by must be 'sequence' or 'file'")
     index_of = {name: i for i, name in enumerate(class_names)}
-    for target in class_map.values():
-        if target not in index_of:
-            raise ValueError(f"class_map target {target!r} is not in class_names {list(class_names)}")
+    for mapped in class_map.values():
+        if mapped not in index_of:
+            raise ValueError(f"class_map target {mapped!r} is not in class_names {list(class_names)}")
+    tag = slug(source_tag)
     report = ConversionReport()
     splits: tuple[Split, ...] = ("train", "val", "test")
-    for split in splits[: len(ratios)]:
-        (out_root / "images" / split).mkdir(parents=True, exist_ok=True)
-        (out_root / "labels" / split).mkdir(parents=True, exist_ok=True)
+    for folder in splits[: len(ratios)]:
+        (out_root / "images" / folder).mkdir(parents=True, exist_ok=True)
+        (out_root / "labels" / folder).mkdir(parents=True, exist_ok=True)
+    written: dict[str, Path] = {}
     for item in items:
-        split: Split = (
-            item.split_hint if respect_source_splits and item.split_hint else splits[stable_split(item.path.name, ratios, seed)]
-        )
+        relative = relative_name(item.path, source_root)
+        if respect_source_splits and item.split_hint:
+            split: Split = item.split_hint
+        else:
+            unit = sequence_key(relative, window=sequence_window, pattern=sequence_pattern) if split_by == "sequence" else relative.as_posix()
+            split = splits[stable_split(f"{tag}:{unit}", ratios, seed)]
         lines = []
         for box in item.boxes:
             target = class_map.get(box.label)
@@ -228,16 +295,23 @@ def write_yolo_dataset(
             lines.append(_yolo_line(box, index_of[target], item.width, item.height))
         if not lines and not keep_negatives:
             continue
-        destination = out_root / "images" / split / item.path.name
-        if not destination.exists():
-            if link:
-                try:
-                    destination.symlink_to(item.path.resolve())
-                except OSError:
-                    shutil.copy2(item.path, destination)
-            else:
+        flat = "__".join(slug(part) for part in relative.with_suffix("").parts)
+        name = f"{tag}__{split}__{flat}"
+        key = f"{split}/{name}"
+        if key in written and written[key] != item.path:
+            raise DatasetFormatError(f"two source images map to the same output name {name}: {written[key]} and {item.path}")
+        written[key] = item.path
+        destination = out_root / "images" / split / f"{name}{item.path.suffix.lower()}"
+        if destination.is_symlink() or destination.exists():
+            destination.unlink()  # a re-run replaces this source's own file, never another source's
+        if link:
+            try:
+                destination.symlink_to(item.path.resolve())
+            except OSError:
                 shutil.copy2(item.path, destination)
-        (out_root / "labels" / split / (item.path.stem + ".txt")).write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        else:
+            shutil.copy2(item.path, destination)
+        (out_root / "labels" / split / f"{name}.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
         report.images[split] = report.images.get(split, 0) + 1
         report.boxes[split] = report.boxes.get(split, 0) + len(lines)
         if not lines:
@@ -269,8 +343,12 @@ def convert_dataset(
     class_map: Mapping[str, str],
     source_names: Sequence[str] | None = None,
     images_dir: Path | None = None,
+    source_tag: str | None = None,
     **kwargs: object,
 ) -> ConversionReport:
+    """Parses one source and writes it into ``out_root`` (see ``write_yolo_dataset``). ``source_tag`` (default: the
+    source folder's name) prefixes every output file, so sources never collide."""
+    root = images_dir if (fmt == "coco" and images_dir is not None) else (source if source.is_dir() else source.parent)
     if fmt == "yolo":
         if not source_names:
             raise ValueError("source_names (the source dataset's class list) is required for yolo input")
@@ -285,7 +363,15 @@ def convert_dataset(
         items = parse_voc(source)
     else:
         raise ValueError(f"unknown format {fmt}")
-    return write_yolo_dataset(items, out_root, class_names=class_names, class_map=class_map, **kwargs)  # type: ignore[arg-type]
+    return write_yolo_dataset(
+        items,
+        out_root,
+        class_names=class_names,
+        class_map=class_map,
+        source_tag=source_tag or source.name,
+        source_root=root,
+        **kwargs,  # type: ignore[arg-type]
+    )
 
 
 # --- Reading the converted layout --------------------------------------------------------------------------

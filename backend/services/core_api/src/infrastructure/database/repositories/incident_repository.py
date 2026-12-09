@@ -81,7 +81,8 @@ def _label(*parts: str | None) -> str | None:
 _INCIDENT_COLUMNS = """i.id, i.organization_id, i.campus_id, i.number, i.title, i.description, i.status, i.priority,
        i.occurred_at, i.camera_id, i.camera_name, i.building_id, i.floor_id, i.area_id, i.building_name,
        i.floor_name, i.area_name, i.assigned_to, i.assigned_name, i.created_by, i.created_by_name,
-       i.resolution_note, i.closed_at, i.created_at, i.updated_at"""
+       i.resolution_note, i.closed_at, i.created_at, i.updated_at,
+       app_camera_code_at(i.camera_id, i.occurred_at) AS camera_code"""
 _COUNTS = """(SELECT count(*) FROM incident_alerts ia WHERE ia.incident_id = i.id) AS alert_count,
        (SELECT count(*) FROM manual_reports m WHERE m.incident_id = i.id) AS report_count,
        (SELECT count(*) FROM evidence_items e WHERE e.incident_id = i.id) AS evidence_count"""
@@ -100,6 +101,7 @@ def _incident(r: Any, counts: bool = True) -> Incident:
         occurred_at=r.occurred_at,
         camera_id=r.camera_id,
         camera_name=r.camera_name,
+        camera_code=r.camera_code,
         location=IncidentLocation(r.building_id, r.floor_id, r.area_id, r.building_name, r.floor_name, r.area_name),
         assigned_to=r.assigned_to,
         assigned_name=r.assigned_name,
@@ -387,7 +389,13 @@ class SqlIncidentRepository:
         rows = await self._run(
             """SELECT a.id, a.alert_type, a.priority, a.status, a.confidence, a.detected_at, a.last_detected_at,
                       a.detection_count, a.camera_id, a.camera_name, a.building_name, a.floor_name, a.area_name,
-                      a.snapshot_ref IS NOT NULL AS has_snapshot, ia.linked_by_name, ia.linked_at
+                      a.snapshot_ref IS NOT NULL AS has_snapshot, ia.linked_by_name, ia.linked_at,
+                      app_camera_code_at(a.camera_id, a.created_at) AS camera_code, a.verdict, a.snapshot_expired,
+                      a.snapshot_expires_at, a.ml_feedback_retained_until,
+                      (SELECT e.id FROM evidence_items e WHERE e.alert_id = a.id AND e.kind = 'SNAPSHOT'
+                        ORDER BY e.promoted_from_alert DESC, e.saved_at LIMIT 1) AS vault_snapshot_id,
+                      (SELECT e.id FROM evidence_items e WHERE e.alert_id = a.id AND e.kind = 'CLIP'
+                        ORDER BY e.promoted_from_alert DESC, e.saved_at LIMIT 1) AS vault_clip_id
                  FROM incident_alerts ia JOIN alerts a ON a.id = ia.alert_id
                 WHERE ia.incident_id = :incident ORDER BY a.detected_at, a.id""",
             {"incident": incident_id},
@@ -408,6 +416,13 @@ class SqlIncidentRepository:
                 has_snapshot=bool(r.has_snapshot),
                 linked_by_name=r.linked_by_name,
                 linked_at=r.linked_at,
+                camera_code=r.camera_code,
+                verdict=r.verdict,
+                snapshot_expired=bool(r.snapshot_expired),
+                snapshot_expires_at=r.snapshot_expires_at,
+                ml_feedback_retained_until=r.ml_feedback_retained_until,
+                vault_snapshot_id=r.vault_snapshot_id,
+                vault_clip_id=r.vault_clip_id,
             )
             for r in rows
         ]
@@ -469,13 +484,14 @@ class SqlIncidentRepository:
 
     async def evidence(self, incident_id: UUID) -> list[LinkedEvidence]:
         rows = await self._run(
-            """SELECT id, kind, title, camera_name, covers_from, covers_to, saved_by_name, saved_at, media_type
+            """SELECT id, kind, title, camera_name, covers_from, covers_to, saved_by_name, saved_at, media_type,
+                      app_camera_code_at(camera_id, saved_at) AS camera_code
                  FROM evidence_items WHERE incident_id = :incident ORDER BY saved_at, id""",
             {"incident": incident_id},
         )
         return [
             LinkedEvidence(r.id, r.kind, r.title, r.camera_name, r.covers_from, r.covers_to, r.saved_by_name,
-                           r.saved_at, r.media_type)
+                           r.saved_at, r.media_type, r.camera_code)
             for r in rows
         ]  # fmt: skip
 
@@ -567,7 +583,8 @@ class SqlIncidentRepository:
                     """SELECT COALESCE(sum(EXTRACT(EPOCH FROM (LEAST(s.ended_at, :until)
                                                               - GREATEST(s.started_at, :since)))), 0) AS covered,
                               (SELECT st.state FROM camera_status st WHERE st.camera_id = :camera) AS state,
-                              EXISTS (SELECT 1 FROM cameras c WHERE c.id = :camera) AS present
+                              EXISTS (SELECT 1 FROM cameras c WHERE c.id = :camera) AS present,
+                              app_camera_code_at(:camera, :since) AS camera_code
                          FROM recording_segments s
                         WHERE s.camera_id = :camera AND s.started_at < :until AND s.ended_at > :since""",
                     {"camera": camera_id, "since": start, "until": end},
@@ -575,15 +592,16 @@ class SqlIncidentRepository:
             ).one()
             covered = float(row.covered or 0)
             wanted = max((end - start).total_seconds(), 1.0)
+            code = row.camera_code
             if not row.present:
-                gaps.append(FootageGap(camera_id, camera_name, start, end, "CAMERA_REMOVED"))
+                gaps.append(FootageGap(camera_id, camera_name, start, end, "CAMERA_REMOVED", camera_code=code))
                 continue
             if covered <= 0:
-                gaps.append(FootageGap(camera_id, camera_name, start, end, "NO_RECORDING", 0.0))
+                gaps.append(FootageGap(camera_id, camera_name, start, end, "NO_RECORDING", 0.0, code))
             elif covered / wanted < _COVERED_ENOUGH:
-                gaps.append(FootageGap(camera_id, camera_name, start, end, "PARTIAL_RECORDING", covered))
+                gaps.append(FootageGap(camera_id, camera_name, start, end, "PARTIAL_RECORDING", covered, code))
             if row.state == "OFFLINE":
-                gaps.append(FootageGap(camera_id, camera_name, start, end, "CAMERA_OFFLINE", covered))
+                gaps.append(FootageGap(camera_id, camera_name, start, end, "CAMERA_OFFLINE", covered, code))
         return gaps
 
     async def notify(self, user_id: UUID, kind: str, incident_id: UUID, title: str) -> None:
@@ -597,7 +615,8 @@ class SqlIncidentRepository:
         """Verified Person Search results linked to the case (migration 0028)."""
         rows = await self._run(
             """SELECT c.id, c.search_id, c.camera_name, c.location_label, c.observed_at, c.similarity, c.band,
-                      c.review, c.reviewed_by_name, c.crop_path IS NOT NULL AS has_crop
+                      c.review, c.reviewed_by_name, c.crop_path IS NOT NULL AS has_crop,
+                      app_camera_code_at(c.camera_id, c.observed_at) AS camera_code
                  FROM person_search_candidates c WHERE c.incident_id = :incident ORDER BY c.observed_at""",
             {"incident": incident_id},
         )
@@ -606,6 +625,7 @@ class SqlIncidentRepository:
                 "result_id": str(r.id),
                 "search_id": str(r.search_id),
                 "camera_name": r.camera_name,
+                "camera_code": r.camera_code,
                 "location": r.location_label,
                 "observed_at": r.observed_at.isoformat(),
                 "similarity": float(r.similarity),

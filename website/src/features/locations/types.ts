@@ -111,6 +111,8 @@ export interface LocationPath {
 export interface LinkedCamera {
   camera_id: string;
   display_name: string;
+  /** The location-based Camera ID (decision D-029). */
+  camera_code: string | null;
   location: LocationPath;
 }
 

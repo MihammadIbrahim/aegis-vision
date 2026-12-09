@@ -1,7 +1,6 @@
 import { Archive, FileDown, Plus, Trash2, Undo2 } from "lucide-react";
 import { Link } from "react-router-dom";
 
-import { download } from "../../../api/client";
 import { Button, DataTable, ErrorState, PageHeader, StatusBadge, useToast, type Column } from "../../../components/ui";
 import { useAsync } from "../../../hooks/useAsync";
 import { useConfirm } from "../../../hooks/useConfirm";
@@ -143,7 +142,7 @@ export function ImportHistoryPage() {
               variant="ghost"
               size="sm"
               icon={FileDown}
-              onClick={() => void download(`/personnel-imports/${b.id}/annotated-workbook`, "validation.xlsx").catch((e) => toast("error", String(e.message ?? e)))}
+              onClick={() => void imports.annotated(b.id, "validation.xlsx").catch((e) => toast("error", String(e.message ?? e)))}
             >
               Error workbook
             </Button>

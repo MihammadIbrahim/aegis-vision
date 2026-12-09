@@ -1,4 +1,4 @@
-"""Personnel, import and restricted-area access bodies (decision D-016).
+"""Personnel, import and restricted-area access bodies (decisions D-016 and D-030).
 
 Organization and campus never appear in a request: they always come from the signed-in user.
 Supervisors receive the basic shapes only (no contact details, address, notes, custom attributes or
@@ -31,9 +31,11 @@ from src.domain.entities.personnel import (
     AuditEntry,
     CustomField,
     FieldType,
+    MemberSummary,
     Personnel,
     PersonnelCategory,
     PersonnelSummary,
+    format_member_number,
 )
 from src.domain.repositories.i_personnel_repo import ImportBatch, StoredIssue
 from src.domain.services.personnel_rules import FieldIssue
@@ -108,6 +110,9 @@ class PersonnelBasicResponse(_Response):
     start_date: date | None
     end_date: date | None
     assigned_location: AssignedLocation | None
+    member_number: int | None = Field(default=None, description="Sequential Member ID of an ACTIVE member (D-030)")
+    member_id: str | None = Field(default=None, description="The Member ID as shown: 01, 02 … 10, 11")
+    picture_id: int | None = Field(default=None, description="Always equal to member_number")
 
     @classmethod
     def of(cls, s: PersonnelSummary) -> "PersonnelBasicResponse":
@@ -130,6 +135,9 @@ def _summary_fields(s: PersonnelSummary) -> dict[str, Any]:
         "start_date": s.start_date,
         "end_date": s.end_date,
         "assigned_location": location,
+        "member_number": s.member_number,
+        "member_id": format_member_number(s.member_number),
+        "picture_id": s.picture_id,
     }
 
 
@@ -182,6 +190,9 @@ class PersonnelDetailResponse(_Response):
     deactivated_by: str | None
     deactivated_at: datetime | None
     deactivation_reason: str | None
+    member_number: int | None = Field(default=None, description="Sequential Member ID of an ACTIVE member (D-030)")
+    member_id: str | None = Field(default=None, description="The Member ID as shown: 01, 02 … 10, 11")
+    picture_id: int | None = Field(default=None, description="Always equal to member_number")
 
     @classmethod
     def of(cls, p: Personnel) -> "PersonnelDetailResponse":
@@ -217,7 +228,31 @@ class PersonnelDetailResponse(_Response):
             deactivated_by=p.deactivated_by_name,
             deactivated_at=p.deactivated_at,
             deactivation_reason=p.deactivation_reason,
+            member_number=p.member_number,
+            member_id=format_member_number(p.member_number),
+            picture_id=p.picture_id,
         )
+
+
+class MemberSummaryResponse(_Response):
+    """The counter at the top of the Personnel page (D-030)."""
+
+    total_members: int = Field(description="ACTIVE members of the campus")
+    last_used_id: int | None = Field(description="The highest Member ID in use, e.g. 11; null without members")
+    next_id: int = Field(description="The Member ID the next member gets, e.g. 12")
+
+    @classmethod
+    def of(cls, m: MemberSummary) -> "MemberSummaryResponse":
+        return cls(total_members=m.total_members, last_used_id=m.last_used_id, next_id=m.next_id)
+
+
+class UnlockRequest(_Request):
+    current_password: str = Field(min_length=1, max_length=256)
+
+
+class UnlockResponse(_Response):
+    unlock_token: str = Field(description="Send as the X-Personnel-Unlock header on the Personnel routes")
+    expires_at: datetime
 
 
 class IssueResponse(_Response):
@@ -413,6 +448,7 @@ class ImportBatchResponse(_Response):
     confirmed_at: datetime | None
     rolled_back_by: str | None
     rolled_back_at: datetime | None
+    picture_count: int | None = Field(default=None, description="Pictures uploaded with the sheet (2-file import)")
 
     @classmethod
     def of(cls, b: ImportBatch) -> "ImportBatchResponse":
@@ -440,6 +476,7 @@ class ImportBatchResponse(_Response):
             confirmed_at=b.confirmed_at,
             rolled_back_by=b.rolled_back_by_name,
             rolled_back_at=b.rolled_back_at,
+            picture_count=b.picture_count,
         )
 
 
@@ -511,6 +548,7 @@ class PreviewRowResponse(_Response):
     category: str
     values: dict[str, Any]
     location: dict[str, str | None]
+    member_number: int | None = Field(default=None, description="The Member ID this row gets (D-030)")
 
 
 class MappingProfileResponse(_Response):

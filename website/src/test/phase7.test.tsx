@@ -39,9 +39,11 @@ const PATH = { level: "AREA", building_id: "b1", building_name: "Admin Block", b
 
 const CAMERAS: Camera[] = [
   { id: "c1", campus_id: "k1", display_name: "Gate Camera", connection_type: "RTSP", stream_url: "rtsp://10.0.0.5:554/s1",
-    environment: "INDOOR", location: PATH as Camera["location"], created_at: null, updated_at: null },
+    environment: "INDOOR", location: PATH as Camera["location"], created_at: null, updated_at: null,
+    mac_address: "A4:14:37:2B:9C:01", assignment_status: "ASSIGNED", camera_code: "AB-F00-SR-001" },
   { id: "c2", campus_id: "k1", display_name: "Spare Camera", connection_type: "ONVIF", stream_url: null,
-    environment: null, location: null, created_at: null, updated_at: null },
+    environment: null, location: null, created_at: null, updated_at: null,
+    mac_address: null, assignment_status: "UNASSIGNED", camera_code: null },
 ];
 
 const treeRoute = { method: "GET", url: /\/locations$/, body: TREE };
@@ -307,18 +309,21 @@ describe("Cameras", () => {
     ],
   };
 
-  it("lists cameras with ID, connection, stream URL, environment, location and online/offline status", async () => {
+  it("lists cameras with MAC address, Camera ID, assignment, connection, stream URL, environment and online/offline status", async () => {
     mockApi([treeRoute, liveRoute, listRoute]);
     renderAs("SUPERVISOR", <CamerasPage />);
     const table = await screen.findByRole("table", { name: "Cameras" });
     expect(within(table).getByText("Gate Camera")).toBeTruthy();
-    expect(within(table).getByText("c1")).toBeTruthy();
+    expect(within(table).getByText("AB-F00-SR-001")).toBeTruthy(); // the location-based Camera ID, not the internal ID
+    expect(within(table).queryByText("c1")).toBeNull();
+    expect(within(table).getByText("A4:14:37:2B:9C:01")).toBeTruthy();
+    expect(within(table).getByText("Assigned")).toBeTruthy();
+    expect(within(table).getByText("Unassigned")).toBeTruthy();
     expect(within(table).getByText("rtsp://10.0.0.5:554/s1")).toBeTruthy();
     expect(within(table).getByText("Indoor")).toBeTruthy();
     expect(within(table).getByText("Admin Block › Ground › Server Room")).toBeTruthy();
     expect(within(table).getByText("ONVIF")).toBeTruthy();
-    expect(within(table).getByText("Not set")).toBeTruthy();
-    expect(within(table).getByText("No location")).toBeTruthy();
+    expect(within(table).getAllByText("Not set")).toHaveLength(2); // no stream URL, and no MAC address (from before D-029)
     expect(screen.getByText("2 cameras.")).toBeTruthy();
     expect(await within(table).findByText("Online")).toBeTruthy();
     expect(within(table).getByText("Offline")).toBeTruthy();
@@ -326,7 +331,7 @@ describe("Cameras", () => {
     // The connection test needs a stream URL; the camera without one cannot be tested.
     expect((screen.getByRole("button", { name: "Test connection of Gate Camera" }) as HTMLButtonElement).disabled).toBe(false);
     expect((screen.getByRole("button", { name: "Test connection of Spare Camera" }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByRole("button", { name: "Add camera" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add to inventory" })).toBeTruthy();
   });
 
   it("tests a camera's connection (POST /live/cameras/{id}/health-check) and shows the result", async () => {
@@ -362,38 +367,37 @@ describe("Cameras", () => {
     await waitFor(() => expect(calls[calls.length - 1].url).toMatch(/\/cameras$/));
   });
 
-  it("adds a camera with a location (POST /cameras)", async () => {
-    const calls = mockApi([treeRoute, listRoute, { method: "POST", url: /\/cameras$/, status: 201, body: CAMERAS[0] }]);
+  it("adds a camera to the inventory, unassigned (POST /cameras)", async () => {
+    const calls = mockApi([treeRoute, listRoute, { method: "POST", url: /\/cameras$/, status: 201, body: { ...CAMERAS[1], display_name: "Lobby Cam" } }]);
     renderAs("SUPERVISOR", <CamerasPage />);
     await screen.findByText("Gate Camera");
-    fireEvent.click(screen.getByRole("button", { name: "Add camera" }));
-    const dialog = screen.getByRole("dialog", { name: "Add camera" });
+    fireEvent.click(screen.getByRole("button", { name: "Add to inventory" }));
+    const dialog = screen.getByRole("dialog", { name: "Add camera to inventory" });
+    expect(within(dialog).queryByLabelText("Building")).toBeNull(); // the location comes later, with Assign
+    fireEvent.change(within(dialog).getByLabelText(/^MAC address/), { target: { value: "a4-14-37-2b-9c-09" } });
     fireEvent.change(within(dialog).getByLabelText(/^Display name/), { target: { value: " Lobby Cam " } });
     fireEvent.change(within(dialog).getByLabelText(/^Stream URL/), { target: { value: " rtsp://10.0.0.9:554/live " } });
-    fireEvent.change(within(dialog).getByLabelText("Building"), { target: { value: "b1" } });
-    fireEvent.change(within(dialog).getByLabelText("Floor"), { target: { value: "f1" } });
-    fireEvent.change(within(dialog).getByLabelText("Area"), { target: { value: "a2" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Add camera" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add to inventory" }));
     await waitFor(() => expect(sent(calls, "POST", /\/cameras$/)).toHaveLength(1));
     expect(sent(calls, "POST", /\/cameras$/)[0].body).toEqual({
-      display_name: "Lobby Cam", connection_type: "RTSP", stream_url: "rtsp://10.0.0.9:554/live",
-      location: { building_id: "b1", floor_id: "f1", area_id: "a2" },
+      mac_address: "A4:14:37:2B:9C:09", connection_type: "RTSP", stream_url: "rtsp://10.0.0.9:554/live", display_name: "Lobby Cam",
     });
-    expect(await screen.findByText("Lobby Cam added.")).toBeTruthy();
+    expect(await screen.findByText("Lobby Cam added to the inventory (unassigned).")).toBeTruthy();
   });
 
   it("never sends a stream URL with credentials", async () => {
     const calls = mockApi([treeRoute, listRoute]);
     renderAs("ADMIN", <CamerasPage />);
     await screen.findByText("Gate Camera");
-    fireEvent.click(screen.getByRole("button", { name: "Add camera" }));
-    const dialog = screen.getByRole("dialog", { name: "Add camera" });
+    fireEvent.click(screen.getByRole("button", { name: "Add to inventory" }));
+    const dialog = screen.getByRole("dialog", { name: "Add camera to inventory" });
+    fireEvent.change(within(dialog).getByLabelText(/^MAC address/), { target: { value: "A4:14:37:2B:9C:09" } });
     fireEvent.change(within(dialog).getByLabelText(/^Display name/), { target: { value: "Yard" } });
     const url = within(dialog).getByLabelText(/^Stream URL/);
     fireEvent.change(url, { target: { value: "rtsp://admin:1234@10.0.0.9/live" } });
     expect(within(dialog).getByText(CREDENTIALS_MESSAGE)).toBeTruthy();
     expect(url.getAttribute("aria-invalid")).toBe("true");
-    const add = within(dialog).getByRole("button", { name: "Add camera" }) as HTMLButtonElement;
+    const add = within(dialog).getByRole("button", { name: "Add to inventory" }) as HTMLButtonElement;
     expect(add.disabled).toBe(true);
     fireEvent.click(add);
     fireEvent.change(within(dialog).getByLabelText(/^Connection type/), { target: { value: "ONVIF" } });
@@ -402,18 +406,17 @@ describe("Cameras", () => {
     expect(sent(calls, "POST", /\/cameras$/)).toHaveLength(0);
   });
 
-  it("edits a camera and removes its location with location: null (PUT /cameras/{id})", async () => {
+  it("edits a camera's details without its location (PUT /cameras/{id})", async () => {
     const calls = mockApi([treeRoute, listRoute, { method: "PUT", url: /\/cameras\/c1$/, body: CAMERAS[0] }]);
     renderAs("ADMIN", <CamerasPage />);
     fireEvent.click(await screen.findByRole("button", { name: "Edit Gate Camera" }));
     const dialog = screen.getByRole("dialog", { name: "Edit Gate Camera" });
-    await waitFor(() => expect((within(dialog).getByLabelText("Area") as HTMLSelectElement).value).toBe("a1"));
-    fireEvent.change(within(dialog).getByLabelText("Building"), { target: { value: "" } });
+    expect(within(dialog).queryByLabelText("Building")).toBeNull(); // the location changes with Reassign / Unassign
+    expect((within(dialog).getByLabelText(/^MAC address/) as HTMLInputElement).value).toBe("A4:14:37:2B:9C:01");
+    fireEvent.change(within(dialog).getByLabelText(/^Stream URL/), { target: { value: "" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(sent(calls, "PUT", /\/cameras\/c1$/)).toHaveLength(1));
-    expect(sent(calls, "PUT", /\/cameras\/c1$/)[0].body).toEqual({
-      display_name: "Gate Camera", connection_type: "RTSP", stream_url: "rtsp://10.0.0.5:554/s1", location: null,
-    });
+    expect(sent(calls, "PUT", /\/cameras\/c1$/)[0].body).toEqual({ display_name: "Gate Camera", connection_type: "RTSP", stream_url: null });
   });
 
   it("shows the server's refusal (duplicate name) inside the dialog", async () => {

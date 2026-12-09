@@ -8,6 +8,7 @@ import { useAsync } from "../../../hooks/useAsync";
 import { formatDateTime } from "../../../lib/format";
 import { cameras } from "../../cameras";
 import { personSearch, type Scope } from "../api";
+import { CameraIdLabel } from "../../cameras/components/CameraIdLabel";
 
 function toIso(local: string): string | undefined {
   return local ? new Date(local).toISOString() : undefined;
@@ -127,6 +128,7 @@ export function PersonSearchPage() {
                 <li key={o.id} className="crop-card">
                   {o.has_crop ? <AuthMedia path={personSearch.paths.observationCrop(o.id)} alt={`Person on ${o.camera_name}`} className="crop" /> : <div className="crop muted small">No picture</div>}
                   <span className="small">{o.camera_name}</span>
+                  <CameraIdLabel code={o.camera_code} id={o.camera_id} />
                   <span className="muted small">{formatDateTime(o.observed_at)}</span>
                   <Button size="sm" variant="secondary" icon={Search} loading={busy === o.id} onClick={() => void run(o.id, () => personSearch.byObservation(o.id, scope()))}>
                     Find this person

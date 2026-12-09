@@ -11,6 +11,7 @@ import { alerts } from "../../alerts";
 import { manualReports } from "../../manual-reports";
 import { evidence } from "../../video";
 import { CLOSED, incidents, STATUS_HELP, STATUS_ORDER, type Incident, type IncidentStatus, type LinkKind } from "../api";
+import { cameraIdText } from "../../cameras/components/CameraIdLabel";
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -104,7 +105,7 @@ export function LinkDialog({
     if (kind === "alerts") {
       return (await alerts.list({ limit: 100, offset: 0 })).map((a) => ({
         id: a.id,
-        label: `${statusLook(a.alert_type).label} · ${a.camera_name}`,
+        label: `${statusLook(a.alert_type).label} · ${a.camera_name} (${cameraIdText(a.camera_code, a.camera_id)})`,
         detail: `${formatDateTime(a.detected_at)} · ${statusLook(a.status).label}`,
       }));
     }
@@ -117,7 +118,7 @@ export function LinkDialog({
     }
     return (await evidence.list({ limit: 100 })).map((e) => ({
       id: e.id,
-      label: `${e.title} · ${e.camera_name}`,
+      label: `${e.title} · ${e.camera_name}${e.camera_code ? ` (${e.camera_code})` : ""}`,
       detail: `${formatDateTime(e.covers_from)}${e.incident_id ? " · linked to another case" : ""}`,
     }));
   }, [kind]);

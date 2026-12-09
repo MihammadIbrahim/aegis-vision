@@ -34,6 +34,8 @@ export interface Alert {
   status: AlertStatus;
   camera_id: string;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   location: AlertLocation;
   /** A decimal between 0 and 1, sent as a string; null when the detector gave none. */
   confidence: string | null;
@@ -56,7 +58,20 @@ export interface Alert {
   responding_count?: number;
   /** A detection snapshot is kept for the alert. */
   has_snapshot?: boolean;
+  /** Decision D-032: what the detector saw, the staff verdict and the 24-hour snapshot staging state. */
+  model_version?: string | null;
+  detection_bbox?: { x1: number; y1: number; x2: number; y2: number; frame_width: number; frame_height: number } | null;
+  detection_raw_label?: string | null;
+  verdict?: AlertVerdict | null;
+  snapshot_expired?: boolean;
+  snapshot_expires_at?: string | null;
+  ml_feedback_retained_until?: string | null;
+  vault_snapshot_id?: string | null;
+  vault_clip_id?: string | null;
 }
+
+/** Why staff closed an alert (D-032): CONFIRMED_THREAT on a resolve; the others on a dismiss. */
+export type AlertVerdict = "CONFIRMED_THREAT" | "FALSE_ALARM" | "DUPLICATE" | "TEST";
 
 /** One escalation of an alert: manual (by a person) or AUTOMATIC / ASSISTANCE (by the system). */
 export interface AlertEscalation {

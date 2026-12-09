@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError
 
 from tests.conftest import DETECTION_TOKEN, DatabaseUrls, _client_for, run_as
 from tests.fakes import FakeEmailSender
+from tests.integration.camera_flow import place_camera, unplace_camera
 from tests.integration.test_locations import area, building, floor
 from tests.integration.test_locations import ok as loc_ok
 from tests.integration.test_ownership_and_deletion import (
@@ -105,19 +106,15 @@ async def site(
     ]:
         await loc_ok(registration_client, a, "PUT", f"/guard-assignments/{data[guard]['display_id']}", selection)
     data["camera_a"] = one(owner_query, "SELECT id FROM cameras WHERE campus_id = %(c)s", c=ucp["campus_a"])
-    await loc_ok(
-        registration_client,
-        a,
-        "PUT",
-        f"/camera-links/{data['camera_a']}",
-        {"building_id": block, "floor_id": ground, "area_id": lobby},
+    await place_camera(
+        registration_client, a, data["camera_a"], {"building_id": block, "floor_id": ground, "area_id": lobby}
     )
     b_block = await building(registration_client, b, "B Block")
     await loc_ok(
         registration_client, b, "PUT", f"/guard-assignments/{ucp['gb']['display_id']}", {"building_id": b_block}
     )
     data["camera_b"] = one(owner_query, "SELECT id FROM cameras WHERE campus_id = %(c)s", c=ucp["campus_b"])
-    await loc_ok(registration_client, b, "PUT", f"/camera-links/{data['camera_b']}", {"building_id": b_block})
+    await place_camera(registration_client, b, data["camera_b"], {"building_id": b_block})
     return data
 
 
@@ -212,7 +209,7 @@ async def test_the_detection_intake_is_protected(
 async def test_a_camera_without_location_alerts_the_staff_only(
     registration_client: AsyncClient, site: dict[str, Any], owner_query
 ) -> None:
-    await loc_ok(registration_client, site["a"], "DELETE", f"/camera-links/{site['camera_a']}")
+    await unplace_camera(registration_client, site["a"], site["camera_a"])
     alert_id = await new_alert(registration_client, site["camera_a"])
     alert = await ok(registration_client, site["a"], "GET", f"/alerts/{alert_id}")
     assert alert["recipients"] == [] and alert["location"]["building_id"] is None
@@ -231,12 +228,15 @@ async def test_outdoor_perimeter_alerts_reach_the_perimeter_guards(
             "/cameras",
             {
                 "display_name": "Gate Cam",
+                "mac_address": "02:00:00:00:0A:01",
                 "connection_type": "RTSP",
-                "stream_url": None,
-                "location": {"building_id": site["fence"], "area_id": site["gate"]},
+                "stream_url": "rtsp://10.0.0.77/gate",
             },
         )
     )["id"]
+    await place_camera(
+        registration_client, site["a"], gate_camera, {"building_id": site["fence"], "area_id": site["gate"]}
+    )
     alert = await ok(
         registration_client, site["a"], "GET", f"/alerts/{await new_alert(registration_client, gate_camera)}"
     )

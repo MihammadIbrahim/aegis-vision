@@ -19,7 +19,8 @@ from src.domain.entities.recording import (
 from src.domain.repositories.i_recording_repo import ExpiredSegment, SegmentFilter, ServiceCamera
 
 _SEGMENT_COLUMNS = """s.id, s.organization_id, s.campus_id, s.camera_id, x.display_name AS camera_name,
-       s.started_at, s.ended_at, s.relative_path, s.size_bytes, s.created_at"""
+       s.started_at, s.ended_at, s.relative_path, s.size_bytes, s.created_at,
+       app_camera_code_at(s.camera_id, s.started_at) AS camera_code"""
 _SEGMENT_FROM = "FROM recording_segments s JOIN cameras x ON x.id = s.camera_id"
 _SCOPE = "s.organization_id = :org AND s.campus_id = :campus"
 
@@ -42,6 +43,7 @@ def _segment(row: Any) -> RecordingSegment:
         relative_path=row.relative_path,
         size_bytes=row.size_bytes,
         created_at=row.created_at,
+        camera_code=row.camera_code,
     )
 
 

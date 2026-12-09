@@ -2,8 +2,11 @@
 
 Every PUSH_POLL_SECONDS the API claims unsent, unread alert notifications of active users with an FCM token
 (``app_push_claim``: each notification is claimed by exactly one process) and pushes them. A push carries no names,
-places or text from the alert: only its kind and IDs, so the phone wakes up, rings, and the Guard app reads the
-details over the API. Tokens the provider reports as invalid are forgotten. Notifications older than
+places or text from the alert: only its kind, IDs and the alert's type and priority, so the phone wakes up, rings,
+and the Guard app reads the details over the API. Alert pushes are data-only (``ALARM_KINDS``): the Guard app's
+background handler rings a looping alarm until the Guard acknowledges, even when the app is killed or the phone is
+locked. The data never has ``title``, ``message`` or ``body`` keys, which would make the app's notification library
+show a second, silent copy. Tokens the provider reports as invalid are forgotten. Notifications older than
 PUSH_MAX_AGE_SECONDS are never pushed.
 """
 
@@ -26,14 +29,31 @@ _TEXT = {
 }
 
 
-def message_for(kind: str, notification_id: str, alert_id: str | None, incident_id: str | None) -> PushMessage:
+# Pushes about an alert the Guard must acknowledge: sent data-only, so the app rings its looping alarm.
+ALARM_KINDS = frozenset({"ALERT_NEW", "ALERT_ESCALATED", "ALERT_AUTO_ESCALATED", "ALERT_ASSISTANCE_BROADCAST"})
+
+
+def message_for(
+    kind: str,
+    notification_id: str,
+    alert_id: str | None,
+    incident_id: str | None,
+    alert_type: str | None = None,
+    alert_priority: str | None = None,
+) -> PushMessage:
     title, body = _TEXT.get(kind, ("Security notification", "Open the Guard app."))
     data = {"kind": kind, "notification_id": notification_id}
     if alert_id:
         data["alert_id"] = alert_id
     if incident_id:
         data["incident_id"] = incident_id
-    return PushMessage(title=title, body=body, data=data)
+    alarm = kind in ALARM_KINDS and alert_id is not None
+    if alarm:
+        if alert_type:
+            data["alert_type"] = alert_type
+        if alert_priority:
+            data["priority"] = alert_priority
+    return PushMessage(title=title, body=body, data=data, data_only=alarm)
 
 
 async def dispatch_once(
@@ -44,7 +64,8 @@ async def dispatch_once(
         rows = (
             await session.execute(
                 text(
-                    "SELECT notification_id, kind, alert_id, incident_id, tokens FROM app_push_claim(:limit, :max_age)"
+                    "SELECT notification_id, kind, alert_id, incident_id, tokens, alert_type, alert_priority "
+                    "FROM app_push_claim(:limit, :max_age)"
                 ),
                 {"limit": limit, "max_age": max_age_seconds},
             )
@@ -58,6 +79,8 @@ async def dispatch_once(
             str(row.notification_id),
             None if row.alert_id is None else str(row.alert_id),
             None if row.incident_id is None else str(row.incident_id),
+            row.alert_type,
+            row.alert_priority,
         )
         for token in row.tokens:
             outcome = await sender.send(token, message)

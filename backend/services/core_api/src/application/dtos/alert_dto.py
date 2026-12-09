@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.application.dtos.location_dto import LocationSelectionRequest
 from src.domain.entities.alert import (
@@ -16,6 +16,7 @@ from src.domain.entities.alert import (
     AlertPriority,
     AlertStatus,
     AlertType,
+    AlertVerdict,
     EscalationScope,
 )
 
@@ -26,6 +27,23 @@ class _Strict(BaseModel):
 
 class _Frozen(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class DetectionBox(_Strict):
+    """The detector's box in pixels of the snapshot frame, and that frame's size."""
+
+    x1: float = Field(ge=0, le=100_000)
+    y1: float = Field(ge=0, le=100_000)
+    x2: float = Field(ge=0, le=100_000)
+    y2: float = Field(ge=0, le=100_000)
+    frame_width: int = Field(ge=1, le=100_000)
+    frame_height: int = Field(ge=1, le=100_000)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "DetectionBox":
+        if self.x2 < self.x1 or self.y2 < self.y1:
+            raise ValueError("x2/y2 must not be smaller than x1/y1")
+        return self
 
 
 class DetectionRequest(_Strict):
@@ -39,6 +57,10 @@ class DetectionRequest(_Strict):
         default=None, min_length=1, max_length=128, description="The worker's own ID; the same ID twice is ignored"
     )
     snapshot_ref: str | None = Field(default=None, max_length=1024)
+    # Decision D-032: what the detector saw, kept for offline review (optional; older workers send none).
+    model_version: str | None = Field(default=None, min_length=1, max_length=100)
+    bbox: DetectionBox | None = None
+    raw_label: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class DetectionResponse(_Frozen):
@@ -56,10 +78,16 @@ class AssessmentRequest(ClientAction):
 
 class ResolveRequest(ClientAction):
     note: str | None = Field(default=None, max_length=1000)
+    verdict: Literal["CONFIRMED_THREAT"] | None = Field(
+        default=None, description="D-032: the detection was real (kept for offline model review)"
+    )
 
 
 class DismissRequest(ClientAction):
     reason: str = Field(max_length=1000)
+    verdict: Literal["FALSE_ALARM", "DUPLICATE", "TEST"] | None = Field(
+        default=None, description="D-032: why it was dismissed; FALSE_ALARM is kept for offline model review"
+    )
 
 
 class EscalateRequest(ClientAction):
@@ -101,6 +129,9 @@ class AlertResponse(_Frozen):
     status: AlertStatus
     camera_id: UUID
     camera_name: str
+    camera_code: str | None = Field(
+        default=None, description="The camera's location-based Camera ID when the alert was raised (D-029)"
+    )
     location: AlertLocation = Field(description="Where the camera was when the alert was raised")
     confidence: Decimal | None
     detected_at: datetime
@@ -121,6 +152,24 @@ class AlertResponse(_Frozen):
     acknowledged_count: int = 0
     responding_count: int = 0
     has_snapshot: bool = Field(default=False, description="A detection snapshot is kept for the alert")
+    # Decision D-032.
+    model_version: str | None = Field(default=None, description="The detector model that raised the alert")
+    detection_bbox: dict[str, object] | None = Field(
+        default=None, description="{x1, y1, x2, y2, frame_width, frame_height} in pixels of the snapshot"
+    )
+    detection_raw_label: str | None = None
+    verdict: AlertVerdict | None = Field(
+        default=None, description="CONFIRMED_THREAT, FALSE_ALARM, DUPLICATE or TEST, when staff chose one"
+    )
+    snapshot_expired: bool = Field(default=False, description="The temporary detector snapshot was erased")
+    snapshot_expires_at: datetime | None = Field(
+        default=None, description="When the temporary detector snapshot is erased unless saved to the vault"
+    )
+    ml_feedback_retained_until: datetime | None = Field(
+        default=None, description="The snapshot is kept until then for offline model review"
+    )
+    vault_snapshot_id: UUID | None = Field(default=None, description="The vault snapshot saved from this alert")
+    vault_clip_id: UUID | None = Field(default=None, description="The vault clip saved from this alert")
 
     @classmethod
     def of(cls, a: Alert) -> "AlertResponse":
@@ -131,6 +180,7 @@ class AlertResponse(_Frozen):
             status=a.status,
             camera_id=a.camera_id,
             camera_name=a.camera_name,
+            camera_code=a.camera_code,
             location=AlertLocation(
                 building_id=a.building_id,
                 building_name=a.building_name,
@@ -167,6 +217,15 @@ class AlertResponse(_Frozen):
             acknowledged_count=a.acknowledged_count,
             responding_count=a.responding_count,
             has_snapshot=a.has_snapshot,
+            model_version=a.model_version,
+            detection_bbox=a.detection_bbox,
+            detection_raw_label=a.detection_raw_label,
+            verdict=a.verdict,
+            snapshot_expired=a.snapshot_expired,
+            snapshot_expires_at=a.snapshot_expires_at,
+            ml_feedback_retained_until=a.ml_feedback_retained_until,
+            vault_snapshot_id=a.vault_snapshot_id,
+            vault_clip_id=a.vault_clip_id,
         )
 
 

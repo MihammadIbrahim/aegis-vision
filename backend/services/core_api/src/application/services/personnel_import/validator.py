@@ -10,7 +10,11 @@ Checks per row (the same ``PersonnelRules`` as the manual form, plus import-only
 * assigned building / floor / area names must exist in this campus;
 * duplicate Institutional IDs and emails **within the file** (error) and identical repeated rows
   (warning);
-* Institutional IDs and emails that **already exist in this campus** (error).
+* Institutional IDs and emails that **already exist in this campus** (error);
+* the **Member ID** (decision D-030): rows are numbered in order from the campus's next free ID; a filled ``id``
+  cell must be exactly that number (not a number already used, not a duplicate, no gap);
+* with pictures (2-file import): every row has exactly one picture named after its Member ID, and every picture
+  belongs to a row; rejected picture files (wrong name, type or size) are errors.
 """
 
 import asyncio
@@ -23,8 +27,10 @@ from uuid import UUID
 from src.application.services.personnel_import.mapping import (
     IGNORE,
     LOCATION_TARGETS,
+    MEMBER_TARGET,
     ColumnMapping,
 )
+from src.application.services.personnel_import.pictures import PictureBundle, parse_member_number
 from src.application.services.personnel_import.reader import (
     SheetReader,
     SheetRow,
@@ -64,6 +70,7 @@ class ValidRow:
     row_number: int
     values: PersonnelValues
     location: LocationTarget | None
+    member_number: int = 0
 
 
 class IdentifierLookup(Protocol):
@@ -151,6 +158,8 @@ class ImportValidation:
     today: date
     chunk_rows: int = 1000
     stop_at_first_error: bool = False
+    member_start: int = 1  # the campus's next free Member ID
+    pictures: PictureBundle | None = None
 
     issues: list[ImportIssue] = field(default_factory=list)
     total_rows: int = 0
@@ -160,6 +169,7 @@ class ImportValidation:
     _external_ids: dict[str, int] = field(default_factory=dict)
     _emails: dict[str, int] = field(default_factory=dict)
     _fingerprints: dict[int, int] = field(default_factory=dict)
+    _members: dict[int, int] = field(default_factory=dict)  # Member ID → first row
 
     def _add(self, issue: ImportIssue) -> None:
         self.issues.append(issue)
@@ -195,6 +205,23 @@ class ImportValidation:
             self.file_issue(error.code, str(error))
         if self.total_rows == 0 and not any(i.row_number is None for i in self.issues):
             self.file_issue("NO_DATA_ROWS", "The file has no data rows below the header row.")
+        self._check_pictures()
+
+    def _picture_issue(self, name: str, code: str, message: str) -> None:
+        self._add(ImportIssue(None, None, name, "picture", Severity.ERROR, code, message))
+
+    def _check_pictures(self) -> None:
+        """Pictures that belong to no row, and picture files that were refused when uploaded."""
+        if self.pictures is None:
+            return
+        for rejected in self.pictures.rejected:
+            self._picture_issue(rejected.name, rejected.code, rejected.message)
+        for number, names in sorted(self.pictures.names.items()):
+            if number not in self._members:
+                for name in names:
+                    self._picture_issue(
+                        name, "UNMATCHED_PICTURE", f"{name} matches no row: no row has Member ID {number}."
+                    )
 
     async def run(self, reader: SheetReader) -> None:
         async for _ in self.chunks(reader):
@@ -256,6 +283,7 @@ class ImportValidation:
             else:
                 raw[target] = cell.value
 
+        member = self._member_number(row.number, raw.pop(MEMBER_TARGET, None), MEMBER_TARGET in unusable)
         location, problem = self.locations.resolve(
             raw.get("assigned_building"), raw.get("assigned_floor"), raw.get("assigned_area")
         )
@@ -270,12 +298,77 @@ class ImportValidation:
         for issue in issues:
             if issue.field not in unusable:
                 self._issue(row.number, issue.field, issue.code, issue.severity, issue.message)
-        if values is None or self.error_count > errors_before:
+        if values is None or member is None or self.error_count > errors_before:
             return None
-        return self._check_duplicates(row.number, values, location)
+        return self._check_duplicates(row.number, values, location, member)
+
+    def _member_number(self, row: int, value: Any, unusable: bool) -> int | None:
+        """The row's Member ID: the next number in order. A filled ``id`` cell must say exactly that (D-030)."""
+        expected = self.member_start + self.total_rows - 1
+        if unusable:
+            return None
+        number = expected
+        if not is_blank(value):
+            given = parse_member_number(value)
+            if given is None:
+                self._issue(row, MEMBER_TARGET, "INVALID_MEMBER_ID", Severity.ERROR, "Member ID must be a number.")
+                return None
+            first = self._members.get(given)
+            if first is not None:
+                self._issue(
+                    row,
+                    MEMBER_TARGET,
+                    "DUPLICATE_IN_FILE",
+                    Severity.ERROR,
+                    f"Member ID {given} is duplicated in this file (also in row {first}).",
+                )
+                return None
+            if given < self.member_start:
+                self._issue(
+                    row,
+                    MEMBER_TARGET,
+                    "MEMBER_ID_TAKEN",
+                    Severity.ERROR,
+                    f"Member ID {given} is already used in this campus; the next free ID is {self.member_start}.",
+                )
+                return None
+            if given != expected:
+                self._issue(
+                    row,
+                    MEMBER_TARGET,
+                    "MEMBER_ID_NOT_SEQUENTIAL",
+                    Severity.ERROR,
+                    f"Member IDs must continue in order from {self.member_start}: this row's ID should be "
+                    f"{expected}, not {given}.",
+                )
+                return None
+            number = given
+        self._members.setdefault(number, row)
+        if self.pictures is not None:
+            names = self.pictures.names.get(number, [])
+            if not names:
+                self._issue(
+                    row,
+                    "picture",
+                    "MISSING_PICTURE",
+                    Severity.ERROR,
+                    f"No picture named {number}.jpg, {number}.jpeg or {number}.png was uploaded for Member ID "
+                    f"{number}.",
+                )
+                return None
+            if len(names) > 1:
+                self._issue(
+                    row,
+                    "picture",
+                    "DUPLICATE_PICTURE",
+                    Severity.ERROR,
+                    f"More than one picture is named for Member ID {number}: {', '.join(names)}.",
+                )
+                return None
+        return number
 
     def _check_duplicates(
-        self, number: int, values: PersonnelValues, location: LocationTarget | None
+        self, number: int, values: PersonnelValues, location: LocationTarget | None, member: int = 0
     ) -> ValidRow | None:
         errors_before = self.error_count
         if values.external_id:
@@ -304,7 +397,7 @@ class ImportValidation:
             self._issue(number, None, "DUPLICATE_ROW", Severity.WARNING, f"This row repeats row {first} exactly.")
         if self.error_count > errors_before:
             return None
-        return ValidRow(number, values, location)
+        return ValidRow(number, values, location, member)
 
     async def _check_existing(self, rows: list[ValidRow]) -> list[ValidRow]:
         if not rows:

@@ -15,8 +15,9 @@ GET    /locations/guard-assignments             Guards with a location
 PUT    /locations/guard-assignments/{guard_id}  set a Guard's location (Guard ID)
 DELETE /locations/guard-assignments/{guard_id}  remove a Guard's location
 GET    /locations/camera-links                  cameras with a location
-PUT    /locations/camera-links/{camera_id}      set a camera's location
-DELETE /locations/camera-links/{camera_id}      remove a camera's location
+PUT    /locations/camera-links/{camera_id}      refused (409 CAMERA_ASSIGNMENT_WORKFLOW_REQUIRED): since D-029 a
+DELETE /locations/camera-links/{camera_id}      camera's location changes only with /cameras/{id}/assign, /reassign,
+                                                /unassign
 
 Another campus's IDs answer 404, the same as IDs that do not exist.
 """

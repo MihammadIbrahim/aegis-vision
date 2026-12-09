@@ -112,3 +112,5 @@ class EvidenceItem:
     floor_id: UUID | None = None
     area_id: UUID | None = None
     location_label: str | None = None
+    camera_code: str | None = None  # the location-based Camera ID at that time (D-029); None while unassigned
+    promoted_from_alert: bool = False  # saved with "Save to Permanent Vault" from the 24-hour staging queue (D-032)

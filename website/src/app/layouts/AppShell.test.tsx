@@ -22,7 +22,7 @@ describe("AppShell", () => {
       ["Video & Evidence", ["Live Cameras", "Recordings", "Evidence Vault", "Person Search"]],
       ["Site & Infrastructure", ["Buildings & Locations", "Cameras", "AI Configuration"]],
       ["Staff", ["Staff Management"]],
-      ["People", ["Personnel Directory", "Restricted-Area Access"]],
+      ["People", ["Restricted-Area Access"]], // the Personnel Directory is Admin-only since D-030
       ["Reports & oversight", ["Reports & Analytics", "Audit Logs"]],
       ["Account & organization", ["Profile"]],
     ]);

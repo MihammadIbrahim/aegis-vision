@@ -60,5 +60,17 @@ class SetGuardPasswordRequest(_Strict):
     current_password: str = Field(max_length=256, description="The acting Admin's or Supervisor's own password")
 
 
+class UpdateSupervisorRequest(_Strict):
+    full_name: str = Field(max_length=200)
+    username: str = Field(max_length=64)
+    phone_number: str = Field(max_length=32)
+    current_password: str = Field(max_length=256, description="The acting Admin's own password")
+
+
+class SetSupervisorPasswordRequest(_Strict):
+    new_password: str = Field(max_length=256)
+    current_password: str = Field(max_length=256, description="The acting Admin's own password")
+
+
 class StaffStatusRequest(_Strict):
     current_password: str = Field(max_length=256, description="The acting Admin's own password")

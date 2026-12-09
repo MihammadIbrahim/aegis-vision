@@ -57,6 +57,7 @@ def onnx_scorer(manifest_path: Path, providers: list[str] | None = None) -> tupl
         target_fps=float(manifest.input.target_fps or 8),
         size=int(manifest.input.crop or manifest.input.shape[-1]),
         resize_short=int(manifest.input.resize_short or manifest.input.shape[-1]),
+        resize_mode="letterbox" if manifest.input.resize_mode == "letterbox" else "center_crop",
     )
 
     def score(clips: torch.Tensor) -> np.ndarray:
@@ -106,8 +107,19 @@ def load_fight_checkpoint(path: Path, device: torch.device) -> tuple[FightClassi
     model = FightClassifier(spec)
     model.load_state_dict(checkpoint["model"])
     model.to(device)
-    clip_cfg = config.get("clip", {})
+    clip_cfg = clip_config(config)
     return model, ClipSpec(**{k: v for k, v in clip_cfg.items() if k in ClipSpec.__dataclass_fields__}), config
+
+
+def clip_config(config: dict[str, Any]) -> dict[str, Any]:
+    """The run's ``clip`` section. Runs made before ``resize_mode`` existed used the short-side resize + centre crop
+    and 8 fps: they keep that, so an old checkpoint is never evaluated or exported with the wrong pre-processing."""
+    clip_cfg = dict(config.get("clip", {}))
+    clip_cfg.setdefault("resize_mode", "center_crop")
+    clip_cfg.setdefault("target_fps", 8.0)
+    clip_cfg.setdefault("resize_short", 182)
+    clip_cfg.setdefault("size", 160)
+    return clip_cfg
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -118,13 +130,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--layout", required=True, choices=["rwf2000", "rlvs", "ucfcrime", "folders"])
     parser.add_argument("--split", default="test", choices=["train", "val", "test"])
+    parser.add_argument("--ucf-annotations", type=Path, help="ucfcrime: temporal annotations (violence videos without them are left out)")
     parser.add_argument("--threshold", default="0.5", help="probability threshold, auto (val only), or manifest")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
-    items = [i for i in list_videos(args.data, args.layout) if i.split == args.split]
+    items = [i for i in list_videos(args.data, args.layout, ucf_annotations=args.ucf_annotations) if i.split == args.split]
     if args.manifest:
         scorer, spec, thresholds = onnx_scorer(args.manifest)
         threshold: float | None = float(thresholds.get("violence_probability", 0.5)) if args.threshold == "manifest" else None if args.threshold == "auto" else float(args.threshold)

@@ -32,7 +32,7 @@ from sqlalchemy.pool import NullPool
 
 from src.config.settings import Settings
 from src.entrypoints.seed_super_admin import seed_super_admin
-from src.infrastructure.security.jwt import create_access_token, create_platform_token
+from src.infrastructure.security.jwt import create_access_token, create_personnel_unlock_token, create_platform_token
 from src.infrastructure.security.password import Argon2PasswordHasher
 from src.main import create_app
 from tests.fakes import FakeEmailSender
@@ -171,6 +171,14 @@ async def run_as(engine: AsyncEngine, user_id: UUID | None, sql: str, params: di
 def auth_header(user_id: UUID, *, secret: str = JWT_SECRET, expires_minutes: int = 5) -> dict[str, str]:
     token = create_access_token(user_id, secret=secret, algorithm=JWT_ALGORITHM, expires_minutes=expires_minutes)
     return {"Authorization": f"Bearer {token}"}
+
+
+def unlock_header(user_id: UUID, *, expires_minutes: int = 5) -> dict[str, str]:
+    """The Personnel page unlock (decision D-030), as ``POST /personnel/unlock`` would issue it."""
+    token = create_personnel_unlock_token(
+        user_id, secret=JWT_SECRET, algorithm=JWT_ALGORITHM, expires_minutes=expires_minutes
+    )
+    return {"X-Personnel-Unlock": token}
 
 
 # --- Platform Super Admin fixtures ---

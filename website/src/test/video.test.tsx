@@ -21,6 +21,7 @@ import { mockApi, renderAs, sent, sessionFor } from "./helpers";
 const camera = (id: string, name: string): Camera => ({
   id, campus_id: "k1", display_name: name, connection_type: "RTSP", stream_url: `rtsp://10.0.0.${id.length}/s`,
   environment: null, location: null, created_at: null, updated_at: null,
+  mac_address: null, assignment_status: "UNASSIGNED", camera_code: null,
 });
 const status = (state: "ONLINE" | "OFFLINE" | "UNKNOWN", last_error: string | null = null) => ({
   state, last_error, last_seen_at: null, source: "INGESTION" as const, state_changed_at: null, reported_at: null,

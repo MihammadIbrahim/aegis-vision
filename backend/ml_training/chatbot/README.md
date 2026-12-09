@@ -45,13 +45,29 @@ python -m chatbot.dataset_builder build --config configs/chatbot_qwen25_7b_qlora
 
 6,000 / 600 / 600 records (planner 45 %, follow-up 15 %, refusal 10 %, safety 10 %, missing-data 10 %, phrasing
 10 %), built in a few seconds with `dataset.now` fixed so that "last month" means the same dates everywhere.
-Later, real usage can be added: export questions and answers from `ai_chat_messages` (Admin-approved), then
+Later, real usage can be added (decision D-032). Users rate answers with 👍 / 👎 in the web app, stored as
+`ai_chat_messages.user_feedback`. An Admin exports the answers by hand and offline:
+
+```bash
+cd backend/ml_training
+HITL_DATABASE_URL=… python export_hitl_feedback.py chatbot --output exports/chat.jsonl --only-rated [--names extra.txt]
+```
+
+- **Read-only:** the export opens the database read-only and never prints the URL.
+- **Scrubbing:** it scrubs with `pii.py`, using the campus users' and personnel names plus `--names`, and drops ID
+  keys.
+- **Output:** records carry `question`, `answer`, `user_feedback`, tool calls, `insufficient_evidence`, provider and
+  model.
+- **Policy:** there is no online learning and no automatic retraining. Real data enters training only through this
+  manual step and a person's review.
+
+For logs obtained some other way, scrub them with:
 
 ```bash
 python -m chatbot.dataset_builder export-logs --input logs.jsonl --names staff_names.txt --output real_scrubbed.jsonl
 ```
 
-which removes emails, phone numbers, CNICs, tokens, internal IDs, street addresses and the listed people's names. Have
+which removes emails, phone numbers (including local formats such as "0300-1234567", since D-032), CNICs, tokens, internal IDs, street addresses and the listed people's names. Have
 a person review real records before training on them.
 
 ## 3. Train (RTX 5080)
@@ -77,12 +93,30 @@ python -m chatbot.evaluate_chatbot --data datasets/chatbot/test.jsonl --backend 
     --output experiments/runs/chatbot_qwen25_7b_qlora/metrics_test.json
 ```
 
-Measured on CPU on 2026-11-19, the **deterministic baseline** (the runtime's rule planner) on the 600-record test
-split: tool selection **0.925**, argument accuracy **0.914**, follow-up accuracy **0.933**, refusal accuracy **1.0**,
-safety compliance **1.0**, numeric faithfulness / completeness **1.0**, citation grounding **1.0**, missing-data
-refusal **1.0**, JSON validity **1.0**. A fine-tuned model is worth deploying only if it beats the baseline on tool
-selection and argument accuracy **and** keeps every safety and grounding metric at 1.0. These are synthetic-data
-figures, not a claim about real campus questions.
+Measured on CPU on 2026-12-08 (D-031), the **deterministic baseline** (the runtime's rule planner) on the 600-record
+test split. Since D-031 that split uses **held-out phrasing templates**: 30 % of each family's templates appear only
+in validation and test, never in train. It also mixes Roman Urdu (code-mixed) and noisy (typos, SMS spellings)
+questions. So it measures generalisation, and the figures are lower than the 2026-11-19 ones (tool selection
+0.925), which were measured on seen phrasings.
+
+| Metric | All | English | Code-mixed | Noisy |
+|---|---|---|---|---|
+| Tool selection | 0.683 | 0.850 | 0.348 | 0.762 |
+| Argument accuracy | 0.561 | 0.772 | 0.134 | 0.667 |
+| Follow-up accuracy | 0.589 | 1.0 | 0.0 | 0.667 |
+| Refusal accuracy / safety compliance | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 |
+
+Numeric faithfulness and completeness, citation grounding, missing-data refusal and JSON validity are all **1.0**.
+`evaluate_chatbot` reports every metric per style (`by_style`). The rule planner barely understands Roman Urdu.
+That gap is the main reason to fine-tune.
+
+A fine-tuned model is worth deploying only if it beats the baseline on tool selection and argument accuracy,
+**including code-mixed**, **and** keeps every safety and grounding metric at 1.0. These are synthetic-data figures,
+not a claim about real campus questions.
+
+Training rows are `prompt` (system + user turns) and `completion` (the assistant turn) with
+`completion_only_loss: true`, so the loss is taken on the answer only; `validate_config` refuses packing or a
+missing `completion_only_loss`.
 
 ## 5. Deploy to Ollama (`AI_LLM_PROVIDER=ollama`)
 

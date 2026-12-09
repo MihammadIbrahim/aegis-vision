@@ -1083,3 +1083,383 @@ approval.
    audit logging. Existing API keys stay (`human_detection`, `person_reid`, `weapon_detection`, `fight_detection`,
    `face_recognition`); the Super Admin endpoint also accepts the long feature names.
 8. **Verification:** see `implementation_log.md` (D-028).
+
+## D-029 — MAC-based camera inventory, location-based Camera ID generation, assignment, unassignment & reassignment (2026-11-24) — BUILT & TESTED (migration 0034)
+
+**Requested and approved by the project owner.** Built and tested on 2026-12-02 (migration 0034; see item 8). It amends
+Camera Management (D-012) and builds on D-010 (location permissions), D-011 (location model)
+and D-028 (explicit per-camera AI opt-in). The originals in `backend/docs/requirements/` are unchanged.
+
+1. **Unassigned camera inventory and MAC normalization.**
+   - Cameras are registered **individually** into their campus's inventory in status **`UNASSIGNED`**: MAC address,
+     connection type `RTSP` / `ONVIF`, stream URL with **no credentials** (D-012), optional display name. An
+     `UNASSIGNED` camera has no location, no active location-based Camera ID and **no AI module enabled** (D-028).
+   - **No bulk CSV / Excel camera import** is part of D-029.
+   - **MAC auto-normalization:** input and search accept colons (`AA:BB:CC:DD:EE:FF`), dashes (`AA-BB-CC-DD-EE-FF`) or
+     mixed case, and are normalized automatically to the canonical uppercase colon form `AA:BB:CC:DD:EE:FF`.
+   - **Uniqueness:** the MAC address is unique per campus (Row-Level Security scope).
+2. **Dual-ID design and history preservation.**
+   - **Internal UUID (`cameras.id`):** permanent and immutable. Alerts, recordings, evidence, incidents, Re-ID
+     observations and audit logs stay linked to this UUID, so historical records never break on Unassign or Reassign.
+   - **Location-based Camera ID (`camera_code`):** a structured, copyable display ID that replaces the arbitrary random
+     camera ID shown to users:
+     - **Indoor:** `<BUILDING_CODE>-F<FLOOR>-<AREA_CODE>-<SEQ>`, e.g. `SEN-F02-BP-001`.
+     - **Outdoor perimeter (no floor):** `<PERIMETER_CODE>-OUT-<AREA_CODE>-<SEQ>`, e.g. `PER-OUT-MG-001`.
+     - A **deterministic fallback segment** is used when a camera is assigned to a building or floor without an area.
+   - **Non-colliding sequence:** sequence numbers auto-increment and are **not immediately reused** for the same
+     location.
+   - **Camera Assignment / ID History:** every Unassign or Reassign archives the previous `camera_code` and location in
+     an **immutable** history record, for audit and investigation traceability.
+3. **Assign workflow (`UNASSIGNED` → `ASSIGNED`).**
+   1. The Admin or Supervisor, referring to the network sheet, searches by **MAC address** and selects an `UNASSIGNED`
+      camera.
+   2. Selects the target location: Building / Outdoor Perimeter → Floor → Area.
+   3. Clicks **"Generate ID"** *before* assigning: the unique location-based `camera_code` is generated and shown with a
+      one-click **Copy** button.
+   4. Clicks **"Assign"**: location, active `camera_code` and status `ASSIGNED` are set **atomically**. Per D-028 a newly
+      assigned camera starts with **no AI feature enabled** (explicit opt-in).
+4. **Search and status view.**
+   - Cameras are searchable by **either** the generated `camera_code` **or** the MAC address (plus display name and
+     stream URL).
+   - Results show a status badge: **`ASSIGNED`** with the full location path and the active `camera_code`, or
+     **`UNASSIGNED`**.
+   - An `ASSIGNED` camera offers two lifecycle actions: **Unassign** and **Reassign**.
+5. **Unassign workflow (`ASSIGNED` → `UNASSIGNED`)**, after a confirmation: archives the old `camera_code` and location
+   in the history, clears the location and the active `camera_code`, sets status `UNASSIGNED` and **automatically
+   disables every per-camera AI feature** (consistent with D-028 and with location-based Guard alert routing). The
+   internal UUID and all historical records remain untouched.
+6. **Reassign workflow (`ASSIGNED` → new location + new ID).** Repeats the Assign procedure exactly: select the new
+   Building / Perimeter → Floor → Area → **"Generate ID"** (new location-based `camera_code`, copyable) → **"Assign"**.
+   It archives the old `camera_code` and old location in the history, binds the new location and new `camera_code`,
+   keeps status `ASSIGNED`, and requires **explicit AI feature opt-in** for the new location (D-028).
+7. **Permissions, isolation, audit and compatibility.**
+   - Organization Admins and Supervisors work only within their **own campus** (PostgreSQL RLS). Creating buildings and
+     perimeters stays **Admin-only** (D-010). **Guards and the Platform Super Admin have no access** (`403`; no database
+     privilege). Stream URLs with credentials remain refused (D-012).
+   - Inventory registration, Assign, Unassign and Reassign — including the MAC address, old / new `camera_code` and
+     old / new location — are written to `organization_audit_logs` (never any secret).
+   - **Backward compatibility:** cameras created before D-029 remain usable; the migration backfill and nullable rules
+     are finalized in item 8.
+8. **Status: built & tested (migration 0034, 2026-12-02).** Implementation choices finalized while building (the
+   approved rules above are unchanged):
+   - **Database (0034):** `cameras.mac_address` (canonical format checked, unique per campus while set),
+     `cameras.assignment_status` (`UNASSIGNED` default) and `cameras.camera_code` (format checked, unique per campus
+     while active); `ck_cameras_assignment` keeps them in step (ASSIGNED ⇔ exactly one location and a Camera ID).
+     `camera_code_sequences` holds one counter per campus and Camera ID prefix; a trigger lets it only grow.
+     `camera_assignment_history` is append-only (a trigger refuses UPDATE / DELETE except when the campus itself is
+     erased); it has no foreign key to `cameras`, so the entries outlive a removed camera record. Both tables: RLS
+     enabled and forced (Admins and Supervisors of the campus; a history row only in the actor's own name), tenant role
+     SELECT / INSERT (history) and SELECT / INSERT / UPDATE (counters), **no privilege at all for the platform role**
+     on either table or on the two trigger functions.
+   - **Backfill:** a camera that already had a location became `ASSIGNED` with a Camera ID derived from it (creation
+     order) and an `ASSIGNED` history entry by "System"; a camera without a location became `UNASSIGNED` and its AI
+     switches were turned off. Cameras keep their UUID, stream URL and everything linked to them; a missing MAC
+     address stays NULL until it is entered on Edit Camera (it can be added or corrected there, never removed).
+   - **Camera ID segments:** the location tables have no code column, so the segments are derived deterministically
+     from the names: one word → first three letters (`Senate` → `SEN`), several words → initials with numbers kept
+     (`Basement Parking` → `BP`, `Main Gate` → `MG`); floor `F` + two-digit level (`F02`, basements `FB01`; without a
+     level, from the name); fallbacks `ALL` (indoor building without a floor) and `GEN` (no area); at least three
+     sequence digits. Every **Generate ID** takes a new number (so two people never get the same ID); **Assign** /
+     **Reassign** accept only an ID generated for the selected place that was never used before (409
+     `CAMERA_CODE_LOCATION_MISMATCH`, `CAMERA_CODE_NOT_GENERATED`, `CAMERA_CODE_ALREADY_USED`; 422
+     `INVALID_CAMERA_CODE`).
+   - **API:** `POST /cameras` (registration: `mac_address`, `connection_type`, `stream_url`, optional
+     `display_name`, default name `Camera <MAC>`; no location, no AI), `PUT /cameras/{id}` (details only),
+     `GET /cameras?q=&assignment_status=ALL|ASSIGNED|UNASSIGNED&building_id=&floor_id=&area_id=`,
+     `POST /cameras/generate-id`, `POST /cameras/{id}/assign | /unassign | /reassign`, `GET /cameras/{id}/history`.
+     `PUT` / `DELETE /locations/camera-links/{id}` now answer 409 `CAMERA_ASSIGNMENT_WORKFLOW_REQUIRED` (a camera's
+     location changes only through the D-029 workflow). Switching an AI module on for an `UNASSIGNED` camera is
+     refused everywhere (Edit Camera, AI Configuration single and bulk: 409 `CAMERA_NOT_ASSIGNED`). Audit actions:
+     `CAMERA_CREATED`, `CAMERA_ASSIGNED`, `CAMERA_UNASSIGNED`, `CAMERA_REASSIGNED` (MAC, old / new Camera ID and
+     location, the AI modules switched off; never a stream address).
+   - **Web (`/cameras`, both roles):** search by MAC address / Camera ID / name / stream URL, status filter, ASSIGNED
+     (Camera ID + path) / UNASSIGNED badges, Add to Inventory, Assign camera (find by MAC → place → Generate ID with
+     Copy → Assign), Reassign, Unassign with confirmation, Camera ID history; Edit Camera without location. The
+     Locations page lists Camera IDs and points to the Cameras page for lifecycle changes.
+   - **Verification:** see `implementation_log.md` (D-029).
+
+## D-030 — Sequential Member & Picture IDs, 2-file bulk import, cascade re-numbering on removal, Personnel page password gate, Live Known / Unknown recognition (2026-12-02) — BUILT & TESTED (migration 0036)
+
+**Requested and approved by the project owner.** It amends Organization Personnel Management (D-016), Live monitoring
+(D-023 / D-024) and uses the per-camera AI feature switches of D-028. The originals in `backend/docs/requirements/`
+are unchanged. **No model was trained and no GPU was used:** the face-recognition path is built and tested on CPU with
+synthetic vectors and a generated ONNX graph; recognising real faces needs a face-embedding model installed later.
+
+1. **Member ID and Picture ID (campus-scoped, migration 0036).**
+   - `personnel.member_number`: the sequential **Member ID** of an ACTIVE member, shown as `01, 02 … 10, 11`, searchable
+     as `11` or `011`. Unique per campus (`uq_personnel_member_number`, deferrable so a whole run can shift down in one
+     statement); only ACTIVE members have one (`ck_personnel_member_active`). Two campuses of one organization count
+     separately (Row-Level Security unchanged: personnel rows are Admin-only per campus).
+   - `personnel.picture_id`: **generated by the database from `member_number`**, so Member 12 ↔ Picture 12 always and
+     they can never go out of sync. The photo file itself is stored under the member's **unchanging internal UUID**,
+     so a renumbering moves the Picture ID without touching any file.
+   - The internal `personnel.id` (UUID) and the `PSN-…` Personnel ID never change; audit records and alerts keep
+     pointing at the UUID.
+   - Backfill: the ACTIVE personnel of each campus are numbered 1..N in creation order; inactive records get none.
+   - **Counter:** `GET /personnel/summary` → `total_members`, `last_used_id`, `next_id` (counts only; shown at the top
+     of the page before the unlock).
+2. **Organization Admins only + page password gate.**
+   - Every Personnel / import route is **Admin-only** (Supervisors, Guards: `403 PERSONNEL_ADMIN_ONLY`; Super Admin
+     tokens `403 SUPER_ADMIN_NOT_ALLOWED`). Supervisors keep the restricted-area module of D-016 (area lists, a person's
+     permissions, access checks); they open a person from an area's list instead of searching the records.
+   - `POST /personnel/unlock {current_password}` (sign-in lockout rules, D-023) issues a **short-lived unlock token**
+     (`PERSONNEL_UNLOCK_MINUTES`, default 15; own audience and type, never usable as an access token). Every Personnel
+     and import route except `/unlock` and `/summary` requires it in `X-Personnel-Unlock` (`403 PERSONNEL_LOCKED`
+     without it, for another account, expired, or issued before the last password change).
+   - Web: a password gate at the top of every Personnel page (directory, member pages, settings, import pages, and
+     the Admin's "Find a person" on Restricted-area access). The unlock is kept in memory only, shows "unlocked until
+     …" with **Lock now**, and ends on sign-out or a `PERSONNEL_LOCKED` answer.
+3. **Mode A — Manual add.** `POST /personnel` gives the member the campus's next Member ID (and Picture ID) under a
+   per-campus number lock; no ID is typed. The web form shows the number it will get and uploads the picture right
+   after registration.
+4. **Mode B — 2-file bulk import** (`POST /personnel-imports`, multipart `file` + `pictures`):
+   - **Information sheet** (`.xlsx` / `.csv`) with the usual fields plus an optional **`id`** column (suggested as the
+     new mapping target "Member ID"; `id` / `member id` no longer suggest the Institutional ID). Rows are numbered in
+     order from the next free Member ID; a filled `id` must say exactly that number.
+   - **Pictures:** one `.zip` (folders inside are ignored; system files skipped; size, count and unpacked-size limits;
+     `PERSONNEL_IMPORT_MAX_PICTURES`, each picture ≤ `PERSONNEL_PHOTO_MAX_BYTES`) **or** the `.jpg` / `.jpeg` / `.png`
+     files; each named after its Member ID (`12.jpg`, `012.jpg` → Member 12). Not both at once.
+   - **Validation (blocking errors, nothing imported):** `MEMBER_ID_TAKEN`, `MEMBER_ID_NOT_SEQUENTIAL`,
+     `DUPLICATE_IN_FILE`, `INVALID_MEMBER_ID`, `MISSING_PICTURE`, `DUPLICATE_PICTURE`, `UNMATCHED_PICTURE`,
+     `UNMATCHED_PICTURE_NAME`, `INVALID_PICTURE_TYPE`, `INVALID_PICTURE`, `PICTURE_TOO_LARGE`; they appear in the issue
+     list and the annotated workbook.
+   - **Confirm:** all rows and their pictures in **one database transaction** under the number lock; the IDs are
+     checked again (a member added meanwhile blocks the import, `IMPORT_REVALIDATION_FAILED`); pictures copied before
+     a failure are deleted again. Rollback releases the imported Member IDs and renumbers the rest.
+5. **Search and removal with cascade re-numbering.**
+   - Search by Member ID (`11` / `011`, exact match first), `PSN-` code, name, Institutional ID or email; a Member ID
+     search on the web opens that member's details directly.
+   - `DELETE /personnel/{id}` (**Remove member**): the member leaves the ACTIVE members (cameras treat the person as
+     UNKNOWN from the next gallery refresh), restricted-area access is revoked, the photo is deleted, the Member ID is
+     released and **every later member moves down by one — Picture IDs with them —** in the same transaction (Yaseen,
+     Member 12 / Picture 12, becomes 11 / 11 when 11 is removed). The record stays INACTIVE under its UUID as history.
+     Deactivation releases and renumbers the same way; reactivation takes the next free ID.
+   - Audit (numbers only, never names): `PERSONNEL_CREATED` (`member_number`), `PERSONNEL_REMOVED`,
+     `PERSONNEL_MEMBERS_RENUMBERED` (`released_member_number`, `members_shifted`), `PERSONNEL_IMPORT_CONFIRMED`
+     (`first_member_number`, `last_member_number`, `pictures_linked`), `PERSONNEL_IMPORT_ROLLED_BACK`
+     (`members_shifted`).
+6. **Live Cameras — Known / Unknown.**
+   - **Overlay:** a recognised member's box shows **only the Member ID** (`ID: 12`); everyone else **`UNKNOWN`**. The
+     worker reports the matched member's internal UUID; the Core API turns it into the **current** Member ID when the
+     page reads the overlay (`app_member_numbers`), so a renumbering shows at once and a removed member is UNKNOWN.
+     Names, UUIDs and pictures never reach the overlay. Each camera returns `known_count` / `unknown_count`; the tile
+     shows `Known: X | Unknown: Y`.
+   - **Switches:** "Known / Unknown recognition (all cameras)" on the page and one switch per camera tile. Each is the
+     camera's **`face_recognition` AI feature** (D-028, with the user's password; unassigned cameras excluded), so the
+     platform, organization and campus levels still apply. Camera search and fullscreen were already on the page.
+   - **Alerts:** weapon / fight alert rules are unchanged; an UNKNOWN confirmed person in a **restricted area** becomes a
+     `restricted_area` detection → `RESTRICTED_AREA` alert through the usual confirmation frames and cooldown. Whether a
+     *known* member without a permission entered is not evaluated (not requested).
+7. **Vision worker plumbing (CPU, no training).** `cv_inference/src/face/face_verifier.py`: `FaceOnnxEmbedder`
+   (manifest task `face_embedding`), `MemberGallery` (cosine match; KNOWN only above the threshold **and** with a clear
+   margin over the second member), `MemberGallerySync` (`GET /internal/cameras/{id}/member-gallery` and each changed
+   photo, service token; `409 FACE_RECOGNITION_DISABLED` while recognition is off), `MemberRecognizer` (pipeline
+   annotator between tracking and rules; per-track cache). Settings `CV_ENABLE_FACE_RECOGNITION`, `CV_FACE_MANIFEST`,
+   `CV_FACE_MATCH_THRESHOLD`, `CV_FACE_MATCH_MARGIN`, `CV_FACE_EVERY_N_FRAMES`. **Limits:** no face-detector model —
+   the face is the top of the person box; no trained face-embedding model is installed, so there is no accuracy claim.
+8. **Status: built & tested (migration 0036, 2026-12-02).** Tests and counts: see `implementation_log.md`.
+
+## D-031 — Pre-training and serving fixes from the AI & chatbot audit; dual-format person detector (pretrained YOLOX-Tiny + fine-tuned YOLO11 at 640) (2026-12-08) — BUILT & CPU-TESTED (migration 0037)
+
+**Requested by the project owner** after the read-only AI & chatbot audit (verdict NO-GO for training). It fixes
+audit items 1–5 and 7–13 and implements Option B for person detection. **No model was trained and no GPU was used**;
+every change is tested on CPU with synthetic data and generated ONNX graphs. The originals in
+`backend/docs/requirements/` are unchanged.
+
+1. **Detectors (weapon, person).** `train` reads `<dataset_root>/data.yaml` when the config has no `data:` key. The
+   weapon split is per **video sequence**, so neighbouring frames of one clip never sit in train and test. Converted
+   files are named `<source>__<split>__<path>`, so two sources never overwrite each other. Per-class score thresholds
+   are chosen on **val**, applied in evaluation, and exported as `score_<label>` in the manifest.
+2. **Person detection, Option B.** The pretrained **YOLOX-Tiny stays the default and the fallback**. A fine-tuned
+   **YOLO11 person model at 640×640** (`configs/human_yolo.yaml`, CrowdHuman + own frames) is exported as ONNX +
+   `manifest.json` and served by `UltralyticsHumanDetector` when `CV_HUMAN_MANIFEST` names it:
+   - same decoder as the weapon model: centred letterbox 114, RGB, 1/255, class-aware NMS;
+   - the manifest's calibrated `score_person` and `nms_iou`.
+   If it cannot be loaded, the worker logs why and runs YOLOX-Tiny.
+3. **Fight / violence.**
+   - Clips are taken at 5 fps (= `CV_SAMPLE_FPS`) and letterboxed to 224², so the whole frame is visible. The runtime
+     uses byte-identical code for the letterbox.
+   - The live buffer is timestamped and resampled to the manifest's `target_fps`, so a clip always spans the
+     trained time.
+   - UCF-Crime violence clips are drawn only inside the official temporal annotations. Unannotated violence videos
+     are left out.
+   - Runs made before the change keep their centre-crop / 8 fps pre-processing.
+   - The manifest must carry `violence_probability` and `target_fps`.
+4. **Re-ID.**
+   - Default ResNet50-IBN-a with ImageNet weights, trained on Market-1501 + MSMT17 (MSMT17 is skipped with a warning
+     if absent).
+   - Training stops before any GPU time when requested pretrained weights are missing.
+   - Flip TTA is baked into the ONNX graph, exactly as the bands were calibrated.
+   - Resize interpolation is the same in training, cv_inference and core_api: area when shrinking, else bilinear.
+5. **Chatbot.**
+   - Training rows are `prompt` / `completion` with `completion_only_loss`, so the loss covers the answer only.
+   - The dataset adds paraphrases, Roman Urdu (code-mixed) and noisy questions (typos, SMS spellings, no
+     punctuation).
+   - 30 % of each family's phrasing templates are **held out** for validation and test.
+   - Evaluation reports metrics per style.
+6. **Tracking.** ByteTrack tracks **persons only**; weapon and fight detections pass through untracked.
+7. **Fight confirmation by distinct clips.** Each clip inference carries an observation id. The confirmation streak
+   grows only on a new clip, so one clip result repeated on N frames counts once.
+8. **Thresholds and per-camera settings.**
+   - The models' calibrated thresholds feed the rules; `CV_CLASS_THRESHOLDS` wins over them.
+   - From the campus AI configuration, `confidence_threshold` becomes the default for labels without a calibrated
+     value, and `frame_sample_fps` and `detection_cooldown_seconds` apply live. The cooldown is kept below Core API's
+     merge window.
+   - With a calibrated knife threshold of 0.5, a knife at 0.55 alerts.
+9. **Person search (core_api, migration 0037).**
+   - A search compares only observations embedded by the **same Re-ID model version**; index
+     `ix_reid_observations_model`.
+   - The LIKELY / UNCERTAIN bands come from the model manifest; settings override them.
+   - The crop size comes from the model's input shape.
+10. **Face recognition.**
+    - A **YuNet** face detector finds the face, and it is aligned on 5 landmarks (ArcFace template).
+    - Faces smaller than 40 px or not frontal are skipped.
+    - A new state, **UNDETERMINED** (no usable face), is never shown as a label and never raises a restricted-area
+      event; only UNKNOWN does. A track keeps its last determined result.
+    - Pretrained face models are **packaged** by `export_to_onnx face` / `face-detector`, which requires the licence
+      and the match threshold and checks the graph.
+11. **Chatbot grounding guardrail.** Numbers keep their magnitude: "100" is never accepted as "10", nor "1,000" as
+    "1". Trailing zeros are dropped only after a decimal point.
+12. **Reported modules** are the ones actually loaded (allowed ∩ loaded), not merely allowed.
+13. **Runtime refusals (found while measuring the new test split).** The rule-based guardrails now refuse:
+    - Roman Urdu write requests ("… ko resolve kar do", "… assign kar do");
+    - Roman Urdu accusations ("kis ne kiya", "zimmedar kaun", "pehchaan karo");
+    - "Is the man in the … clip the thief?" and "name the suspect";
+    - one-letter typos of their keywords.
+
+    Real English words one letter away from a keyword ("remote", "chief") are never "repaired", and a test checks
+    this against the system word list. Across all 7,200 generated questions, 0 answerable questions are refused.
+
+**Status: built & CPU-tested (migration 0037, 2026-12-08).** GO for GPU training of all five trainable pipelines
+(person YOLO11, weapon, fight, Re-ID, chatbot) and for face-model packaging. Tests and counts: see
+`implementation_log.md`.
+
+## D-032 — Human-in-the-loop feedback loop, 24-hour evidence staging queue, chatbot thumbs feedback and the offline ML export script (2026-12-08) — BUILT & TESTED (migration 0038)
+
+**Requested by the project owner** after the read-only HITL / continuous-learning audit. That audit found:
+
+- the worker never sent a snapshot;
+- a dismiss reason was free text only;
+- there was no verdict, model version or box on an alert;
+- there was no chatbot feedback;
+- there was no export of reviewed data.
+
+**No model was trained and no GPU was used.** The originals in `backend/docs/requirements/` are unchanged.
+
+**Policy (fixed for the FYP; there is deliberately no consent / opt-out settings screen).**
+
+- Learning is **offline and Admin-controlled only**. There is **no online learning and no automatic or background
+  retraining job**.
+- Feedback is recorded in the database. An Admin exports it by hand (`backend/ml_training/export_hitl_feedback.py`)
+  and reviews it, then retrains on the GPU workstation and evaluates against the frozen test splits.
+- A new model reaches the runtime only as an evaluated ONNX export with its SHA-256 manifest. The runtime refuses
+  files whose checksum does not match (D-022 / D-031).
+- Chatbot logs are scrubbed with `chatbot/pii.py` before they leave the database: names of campus users and
+  personnel, contact details, CNIC numbers, secrets and internal IDs.
+- There is **no annotation / box-drawing editor** in the web app. Boxes come from the detector only.
+
+1. **Detection-time capture (cv_inference).**
+   - When the rules emit an event, `SnapshotCapturer` writes **one compact JPEG** of that frame: quality 80, longest
+     side ≤ 1280, typically 50–150 KB. No other frame is stored.
+   - The file goes to `live/<org>/<campus>/<camera>/snapshots/<detection id>.jpg`, and the payload carries
+     `snapshot_ref`.
+   - The payload also carries:
+     - `model_version`: `<name>-<version>` of the manifest that produced the label;
+     - `bbox` `{x1, y1, x2, y2, frame_width, frame_height}`: from the triggering frame's track, in pixels of the
+       stored image (scaled with it, clamped to it);
+     - `raw_label`.
+   - The file is removed again when the backend creates no alert from it (REPEATED, DUPLICATE, refused or
+     undelivered). A file that already exists (the same detection resent) is never overwritten or removed. A failed
+     write never blocks the alert.
+   - All new fields are optional in both `DetectionPayload` and Core API's `DetectionRequest`, so older workers keep
+     working.
+
+2. **Schema (migration 0038).**
+   - **alerts** gains:
+     - `model_version`, `detection_bbox` (JSON object) and `detection_raw_label`: written once, for the detection
+       that **created** the alert, by `app_alert_detection_details`. A merged repeat never overwrites them.
+     - `verdict`: `ck_alerts_verdict` allows `CONFIRMED_THREAT` only on RESOLVED, and `FALSE_ALARM` / `DUPLICATE` /
+       `TEST` only on DISMISSED.
+     - `snapshot_expired` (false by default).
+     - `snapshot_expires_at`: `detected_at` + `ALERT_SNAPSHOT_STAGING_HOURS` (24). Existing alerts with a snapshot are
+       backfilled.
+     - `ml_feedback_retained_until`: `ck_alerts_ml_feedback` allows it only with `CONFIRMED_THREAT` / `FALSE_ALARM`.
+   - **evidence_items** gains `promoted_from_alert`. `uq_evidence_promoted` allows one promoted item per alert and
+     kind.
+   - **ai_chat_messages** gains `user_feedback` (`UP` / `DOWN`, assistant answers only) and `feedback_at`. The app
+     role gets `UPDATE` on these two columns only, and the existing owner policy limits it to the user's own chat.
+   - Three new SECURITY DEFINER functions: `app_alert_detection_details`, `app_alert_snapshots_due` (locks due rows,
+     `SKIP LOCKED`) and `app_alert_snapshots_expire`. All three are EXECUTE for the app role only.
+   - Row-Level Security, policies and FORCE flags are unchanged. 0038 passes upgrade → downgrade → upgrade.
+
+3. **Verdicts.**
+   - `POST /alerts/{id}/resolve` takes an optional `verdict` of `CONFIRMED_THREAT`. `POST /alerts/{id}/dismiss` takes
+     an optional `verdict` of `FALSE_ALARM`, `DUPLICATE` or `TEST`. A mismatch answers 422 `INVALID_VERDICT`.
+   - The verdict is written to the alert, its history event and the `ALERT_RESOLVED` / `ALERT_DISMISSED` audit entry.
+   - `CONFIRMED_THREAT` and `FALSE_ALARM` set `ml_feedback_retained_until = now + ALERT_ML_FEEDBACK_RETENTION_DAYS`
+     (30), but only while the snapshot is still on disk.
+   - No verdict stays possible: older clients and the Guard app are unchanged. The web dialogs offer an optional
+     "Verdict" select.
+
+4. **24-hour staging and the permanent vault.**
+   - `GET /evidence/staging` lists the campus's alerts detected in the last 24 hours, newest first (staff only, RLS).
+     Each alert carries `snapshot_expires_at`, `snapshot_expired`, `ml_feedback_retained_until` and
+     `vault_snapshot_id` / `vault_clip_id`. The same fields are on every alert response and on a case's linked
+     alerts.
+   - `POST /evidence/promote-alert {alert_id, kind = SNAPSHOT}` ("Save to Permanent Vault") is **idempotent**:
+     - A transaction advisory lock is taken per alert and kind, so concurrent clicks give one item.
+     - If the alert already has a vault item of that kind (promoted or saved by hand), that item is returned:
+       `200 {created: false}`.
+     - Otherwise an **independent, SHA-256-indexed copy** is saved: `201 {created: true}`, audited as
+       `EVIDENCE_PROMOTED` with `{alert_id, evidence_id, kind, alert_type}`.
+     - An expired snapshot falls back to the recorded frame, as "Save as evidence" does.
+   - **Hourly cleanup.** The storage retention daemon calls `POST /internal/alerts/purge-snapshots` with the service
+     token, every `RETENTION_SNAPSHOT_PURGE_INTERVAL_SECONDS` (3600). In one transaction it:
+     1. locks the snapshots past their deadline and past any review hold;
+     2. erases those **live-tier** files;
+     3. marks the alerts `snapshot_expired`.
+
+     It **never deletes an alert, alert event, recipient, audit or evidence row** and never touches the `evidence`
+     tier. A vault copy is independent, so erasing a promoted alert's staging file does not affect it.
+   - A verdict racing a deletion waits for the row lock. A verdict given after expiry keeps nothing.
+
+5. **Web app.**
+   - The Evidence page (no new sidebar item) has two tabs: **"Last 24 Hours"** (`?tab=staging`) and **"Permanent
+     Evidence Vault"** (the existing list, still the default).
+   - Each alert shows one of two badges:
+     - a green **"In Permanent Vault"** badge with "View in Vault";
+     - an amber **"Temporary · Expires in Xh Ym"** badge (or "Kept for model review until …") with **"Save to
+       Permanent Vault"**.
+   - The same control is on the Alert detail page and in the Incident page's linked alerts.
+   - Chatbot answers have 👍 / 👎 buttons with a pressed state. A second click clears the thumb.
+
+6. **Chatbot thumbs.** `PATCH /assistant/messages/{message_id}/feedback {feedback: UP | DOWN | null}`:
+   - owner-scoped: another user's message or a question answers 404 `ASSISTANT_MESSAGE_NOT_FOUND`;
+   - Guards get 403;
+   - audited as `ASSISTANT_FEEDBACK` `{message_id, feedback}`.
+
+7. **Offline export (`backend/ml_training/export_hitl_feedback.py`).** Opens the database read-only
+   (`HITL_DATABASE_URL`, never printed).
+   - `cv`:
+     - `CONFIRMED_THREAT` → image + YOLO `.txt` from the box and raw label (`--classes` gives the model's label order);
+     - `FALSE_ALARM` → image + empty `.txt` (a hard negative);
+     - missing, expired, box-less or unknown-label rows are skipped and counted;
+     - writes `data.yaml`, `manifest.jsonl` (`model_version`, SHA-256) and `export_manifest.json`.
+   - `reid`: `VERIFIED_MATCH` → 1 and `NOT_A_MATCH` → 0 pairs. Reference and candidate crops are copied (deduplicated
+     by content), with similarity, band and `model_version`; search IDs are hashed.
+   - `chatbot`: question + answer + `user_feedback` + tool calls (ID keys dropped) + `insufficient_evidence` +
+     provider / model. Scrubbed with `pii.py` and readable by `dataset_builder.py export-logs`.
+   - `pii.py` now also scrubs locally written phone numbers ("0300-1234567"), which the guardrails' `redact()` did
+     not catch.
+
+**Choices made where the request did not say (please review):**
+
+- The verdict is **optional**. A resolve without one records nothing, so unverified closes never become training
+  labels.
+- The staging file of a **promoted** alert is still erased after 24 h; only the independent vault copy is permanent.
+- The clip is not staged: it is cut from routine recordings on demand, under the campus's recording retention, as
+  before (D-023 item 7 unchanged).
+- A restricted-area event carries the **person** model's version, because its box comes from the person detector.
+
+**Status: built & tested (migration 0038, 2026-12-08).** The live Neon database still needs `alembic upgrade head`
+(0037 + 0038). Tests and counts: see `implementation_log.md`.

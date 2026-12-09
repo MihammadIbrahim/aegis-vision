@@ -202,6 +202,8 @@ export interface AlertResponse {
   status: AlertStatus;
   camera_id: string;
   camera_name: string;
+  /** The location-based Camera ID when the alert was raised (decision D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   location: AlertLocation;
   confidence: string | null; // Decimal as a string, e.g. "0.9100"
   detected_at: string;

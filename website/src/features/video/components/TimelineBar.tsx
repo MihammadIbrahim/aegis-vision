@@ -1,5 +1,6 @@
 import { statusLook } from "../../../lib/status";
 import type { EventMarker, RecordingSegment } from "../types";
+import { formatDateTime, formatTime } from "../../../lib/format";
 
 function position(iso: string, since: number, span: number): number {
   return Math.min(100, Math.max(0, ((new Date(iso).getTime() - since) / span) * 100));
@@ -64,8 +65,8 @@ export function TimelineBar({
               type="button"
               className={`timeline-marker tone-${look.tone}`}
               style={{ left: `${position(m.detected_at, start, span)}%` }}
-              title={`${look.label} · ${new Date(m.detected_at).toLocaleString()}`}
-              aria-label={`${look.label} at ${new Date(m.detected_at).toLocaleTimeString()}`}
+              title={`${look.label} · ${formatDateTime(m.detected_at)}`}
+              aria-label={`${look.label} at ${formatTime(m.detected_at)}`}
               onClick={() => onMarker(m)}
             >
               <Icon className="icon" aria-hidden="true" />
@@ -83,8 +84,8 @@ export function TimelineBar({
               type="button"
               className={`timeline-segment${selected === s.id ? " is-selected" : ""}`}
               style={{ left: `${left}%`, width: `${width}%` }}
-              title={`${s.camera_name} · ${new Date(s.started_at).toLocaleTimeString()}`}
-              aria-label={`Recording of ${s.camera_name} at ${new Date(s.started_at).toLocaleTimeString()}`}
+              title={`${s.camera_name} · ${formatTime(s.started_at)}`}
+              aria-label={`Recording of ${s.camera_name} at ${formatTime(s.started_at)}`}
               aria-pressed={selected === s.id}
               onClick={() => onSelect(s)}
             />
@@ -92,9 +93,9 @@ export function TimelineBar({
         })}
       </div>
       <div className="timeline-scale muted small">
-        <span>{new Date(range.start).toLocaleString()}</span>
+        <span>{formatDateTime(range.start)}</span>
         {range.zoomed && <span>Zoomed to the recorded part of the period</span>}
-        <span>{new Date(range.end).toLocaleString()}</span>
+        <span>{formatDateTime(range.end)}</span>
       </div>
     </div>
   );

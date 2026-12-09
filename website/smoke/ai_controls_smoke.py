@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from operations_smoke import Org
+from camera_flow import assign, register
 from personnel_smoke import PASSWORD, Api, check, results
 from realtime_comms_smoke import second_campus
 
@@ -70,24 +71,31 @@ def main() -> int:
     _, ground = api.call("POST", f"/locations/buildings/{block['id']}/floors", {"name": "Ground", "level": 0}, org.admin)
     where = {"building_id": block["id"], "floor_id": ground["id"], "area_id": None}
 
-    def add(token: str, name: str, **extra: Any) -> tuple[int, dict[str, Any]]:
-        body = {"display_name": name, "connection_type": "RTSP", "stream_url": f"rtsp://10.0.0.{len(name)}/{name.replace(' ', '-')}",
-                "location": where, **extra}  # fmt: skip
-        status, camera = api.call("POST", "/cameras", body, token)
-        return status, camera
+    def add(token: str, name: str, place: dict[str, Any] | None = where, **extra: Any) -> tuple[int, dict[str, Any]]:
+        """D-029: register (no AI), Generate ID → Assign at ``place`` (None: stay unassigned), then select AI features
+        with the camera's details."""
+        url = f"rtsp://10.0.0.{len(name)}/{name.replace(' ', '-')}"
+        status, camera = register(api, token, name, url=url)
+        if status != 201 or place is None:
+            return status, camera
+        status, camera = assign(api, token, camera["id"], place)
+        if status != 200 or "ai_modules" not in extra:
+            return status, camera
+        body = {"display_name": name, "connection_type": "RTSP", "stream_url": url, **extra}
+        return api.call("PUT", f"/cameras/{camera['id']}", body, token)
 
     # --- 1. New cameras run nothing ---------------------------------------------------------------------------------
     s, plain = add(org.admin, "Main Gate")
-    check(s == 201 and plain["ai_modules"] == [] and plain["ai_effective_modules"] == [] and run(plain["id"]) == [],
-          "a new camera without AI features runs nothing (ai_modules [], worker [])")  # fmt: skip
+    check(s == 200 and plain["ai_modules"] == [] and plain["ai_effective_modules"] == [] and run(plain["id"]) == [],
+          "a new, assigned camera without AI features runs nothing (ai_modules [], worker [])")  # fmt: skip
     s, chosen = add(sup, "Lobby", ai_modules={"weapon_detection": True, "human_detection": True})
-    check(s == 201 and chosen["ai_modules"] == ["human_detection", "weapon_detection"]
+    check(s == 200 and chosen["ai_modules"] == ["human_detection", "weapon_detection"]
           and run(chosen["id"]) == ["human_detection", "weapon_detection"],
-          "features chosen with the camera run at once (Supervisor add)")  # fmt: skip
+          "features chosen with the camera's details run at once (Supervisor)")  # fmt: skip
     s, body = add(org.admin, "Face Cam", ai_modules={"face_recognition": True})
     check(s == 409 and body.get("code") == "MODULE_NOT_PERMITTED", "a module the platform disables is refused (409)")
     s, edited = api.call("PUT", f"/cameras/{chosen['id']}", {"display_name": "Lobby", "connection_type": "RTSP",
-                         "stream_url": chosen["stream_url"], "location": where,
+                         "stream_url": chosen["stream_url"],
                          "ai_modules": {"fight_detection": True}}, org.admin)  # fmt: skip
     check(s == 200 and edited["ai_modules"] == ["human_detection", "weapon_detection", "fight_detection"],
           "edit adds a feature and keeps the others")  # fmt: skip
@@ -112,7 +120,7 @@ def main() -> int:
     s, _ = api.call("PUT", "/ai-configuration/cameras/bulk", {**bulk, "mode": "SET", "modules": {"human_detection": True}}, org.admin)
     check(s == 200 and all(run(i) == ["human_detection"] for i in ids), "bulk SET (Replace): exactly human detection")
     north = second_campus(api, org, args.outbox)
-    _, north_camera = add(north, "North Gate", location=None)
+    _, north_camera = add(north, "North Gate", place=None)
     s, body = api.call("PUT", "/ai-configuration/cameras/bulk", {**bulk, "camera_ids": [ids[0], north_camera["id"]]}, sup)
     check(s == 404 and run(ids[0]) == ["human_detection"], "another campus's camera: 404 and nothing changes")
     s, _ = api.call("PUT", "/ai-configuration/cameras/bulk", {**bulk, "current_password": "Wrong-pass-2026"}, sup)
@@ -149,7 +157,8 @@ def main() -> int:
     check(s == 401, "a tenant token cannot block (401)")
     s, _ = api.call("PUT", url, {"module_key": "weapon_detection", "blocked": True, "current_password": "Not-the-password-1"}, sa)
     check(s == 403 and "weapon_detection" in run(lobby), "a wrong Super Admin password: 403 and nothing changes")
-    _, other_cam = add(other.admin, "Other Gate", location=None, ai_modules={"weapon_detection": True})
+    _, other_block = api.call("POST", "/locations/buildings", {"name": "Other Block", "kind": "INDOOR"}, other.admin)
+    _, other_cam = add(other.admin, "Other Gate", place={"building_id": other_block["id"]}, ai_modules={"weapon_detection": True})
     s, blocked = api.call("PUT", url, {"module_key": "weapon_detection", "blocked": True, "current_password": args.super_admin_password}, sa)
     check(s == 200 and {p["module_key"]: p["status"] for p in blocked["ai_permissions"]}["weapon_detection"] == "BLOCKED",
           "Super Admin blocks weapon detection for the organization")  # fmt: skip

@@ -61,8 +61,7 @@ describe("role permissions in the UI", () => {
       "Cameras",
       "AI Configuration",
       "Staff Management",
-      "Personnel Directory",
-      "Restricted-Area Access",
+      "Restricted-Area Access", // the Personnel Directory is Admin-only since D-030
       "Reports & Analytics",
       "Audit Logs",
       "Profile",
@@ -73,7 +72,8 @@ describe("role permissions in the UI", () => {
 
   it("renders the Supervisor's navigation without Admin entries", () => {
     renderAs("SUPERVISOR", <Layout>content</Layout>);
-    expect(screen.getByRole("link", { name: "Personnel Directory" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Personnel Directory" })).toBeNull(); // Admin-only since D-030
+    expect(screen.getByRole("link", { name: "Restricted-Area Access" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Bulk Import" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Categories & Fields" })).toBeNull();
   });

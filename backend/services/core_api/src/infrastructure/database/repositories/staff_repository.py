@@ -38,6 +38,9 @@ _STAFF_ROLES = "u.role IN ('GUARD', 'SUPERVISOR')"
 _ACTOR_LOOKUP = text("SELECT user_id, password_hash, locked_until FROM app_staff_actor_lookup()")
 _RECORD_FAILURE = _sql("SELECT app_admin_login_record_failure(:user_id, :max_attempts, :window_seconds)", "user_id")
 _SET_PASSWORD = _sql("SELECT app_staff_set_guard_password(:guard, :password_hash)", "guard")
+_SET_SUPERVISOR_PASSWORD = _sql(
+    "SELECT app_staff_set_supervisor_password(:supervisor, :password_hash)", "supervisor"
+)  # migration 0035
 
 
 def _like(value: str) -> str:
@@ -124,6 +127,28 @@ class SqlStaffRepository:
                 raise Conflict("This username is already taken.", code="USERNAME_TAKEN") from error
             raise
         return result.first() is not None
+
+    async def update_supervisor_details(self, user_id: UUID, full_name: str, username: str, phone: str) -> bool:
+        try:
+            result = await self._run(
+                "UPDATE users u SET full_name = :full_name, username = :username, phone = :phone "
+                f"WHERE {_SCOPE} AND u.id = :id AND u.role = 'SUPERVISOR' AND u.status = 'ACTIVE' RETURNING u.id",
+                {"id": user_id, "full_name": full_name, "username": username, "phone": phone},
+                "id",
+            )
+        except IntegrityError as error:
+            if "uq_users_username_ci" in str(error.orig):
+                raise Conflict("This username is already taken.", code="USERNAME_TAKEN") from error
+            raise
+        return result.first() is not None
+
+    async def set_supervisor_password(self, user_id: UUID, password_hash: str) -> bool:
+        outcome = (
+            await self._session.execute(
+                _SET_SUPERVISOR_PASSWORD, {"supervisor": user_id, "password_hash": password_hash}
+            )
+        ).scalar_one()
+        return outcome == "UPDATED"
 
     async def set_guard_password(self, user_id: UUID, password_hash: str) -> bool:
         outcome = (

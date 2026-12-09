@@ -30,6 +30,9 @@ class NewPersonnel:
     location: LocationTarget | None
     created_via: str  # MANUAL or IMPORT
     import_batch_id: UUID | None = None
+    member_number: int | None = None  # assigned under the campus's number lock (D-030)
+    photo_path: str | None = None  # a picture from a 2-file import
+    photo_content_type: str | None = None
 
 
 class IPersonnelRepository(Protocol):
@@ -56,6 +59,10 @@ class IPersonnelRepository(Protocol):
         self, external_ids: Sequence[str], emails: Sequence[str]
     ) -> tuple[set[str], set[str]]: ...
     async def deactivate_import(self, batch_id: UUID, actor_id: UUID, reason: str) -> list[UUID]: ...
+    # Member IDs (D-030): every change of numbers runs under the campus's number lock, in one transaction.
+    async def lock_member_numbers(self) -> None: ...
+    async def member_counts(self) -> tuple[int, int | None]: ...
+    async def renumber_members(self) -> int: ...
     async def audit_trail(self, target_type: str, target_id: UUID) -> list[AuditEntry]: ...
 
 
@@ -87,6 +94,7 @@ class ImportBatch:
     confirmed_at: datetime | None
     rolled_back_by_name: str | None
     rolled_back_at: datetime | None
+    picture_count: int | None = None  # pictures uploaded with the sheet (2-file import, D-030)
 
 
 @dataclass(frozen=True, slots=True)

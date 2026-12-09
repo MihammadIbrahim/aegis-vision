@@ -93,7 +93,6 @@ class VideoFileSource:
     def frames(self) -> Iterator[Frame]:
         if self._closed:
             raise VideoSourceError("The video source is closed.")
-        interval = None if self._sample_fps is None else 1.0 / self._sample_fps
         next_due = 0.0
         index = -1
         yielded = 0
@@ -115,6 +114,7 @@ class VideoFileSource:
                     return
                 failures = 0
                 offset = index / self.native_fps
+                interval = None if self._sample_fps is None else 1.0 / self._sample_fps  # may change (camera settings)
                 if interval is not None and offset + 1e-9 < next_due:
                     continue
                 if interval is not None:
@@ -134,6 +134,12 @@ class VideoFileSource:
         finally:
             self.close()
 
+    def set_sample_fps(self, fps: float | None) -> None:
+        """A new sampling rate, from the next frame on (the camera's ``frame_sample_fps``)."""
+        if fps is not None and fps <= 0:
+            raise ValueError("sample_fps must be positive")
+        self._sample_fps = fps
+
     def close(self) -> None:
         if not self._closed:
             self._capture.release()
@@ -151,9 +157,10 @@ class VideoFileSource:
 class SpoolFrameSource:
     """Frames the ingestion service wrote as ``<unix ms>-<n>.jpg``; each file is deleted once read.
 
-    Files are taken oldest first. When the folder is empty the source waits ``poll_seconds`` and
-    gives up after ``idle_timeout_seconds`` without a frame (None: wait forever). The timestamp is
-    the capture time encoded in the name; ``index`` counts frames taken by this source.
+    Files are taken oldest first; with ``sample_fps`` (the camera's ``frame_sample_fps``) frames captured less
+    than ``1 / sample_fps`` after the last one kept are dropped. When the folder is empty the source waits
+    ``poll_seconds`` and gives up after ``idle_timeout_seconds`` without a frame (None: wait forever). The
+    timestamp is the capture time encoded in the name; ``index`` counts frames taken by this source.
     """
 
     def __init__(
@@ -164,8 +171,11 @@ class SpoolFrameSource:
         poll_seconds: float = 0.2,
         idle_timeout_seconds: float | None = 30.0,
         max_frames: int | None = None,
+        sample_fps: float | None = None,
     ) -> None:
         self._dir = Path(directory)
+        self._sample_fps = sample_fps
+        self._next_due: datetime | None = None
         self.camera_id = camera_id
         self.source_id = f"spool:{camera_id}"
         self._poll = poll_seconds
@@ -203,8 +213,18 @@ class SpoolFrameSource:
             stamp = path.name.split("-", 1)[0]
             captured = datetime.fromtimestamp(int(stamp) / 1000, tz=UTC) if stamp.isdigit() else datetime.now(UTC)
             last_frame_at = time.monotonic()
+            if self._sample_fps:
+                # The camera's frame_sample_fps: frames closer together than 1 / fps (capture time) are dropped.
+                if self._next_due is not None and captured < self._next_due:
+                    continue
+                self._next_due = captured + timedelta(seconds=1.0 / self._sample_fps)
             yield Frame(camera_id=self.camera_id, source_id=self.source_id, index=index, timestamp=captured, image=image)
             index += 1
+
+    def set_sample_fps(self, fps: float | None) -> None:
+        if fps is not None and fps <= 0:
+            raise ValueError("sample_fps must be positive")
+        self._sample_fps = fps
 
     def close(self) -> None:
         self._closed = True

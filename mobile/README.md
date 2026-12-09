@@ -22,8 +22,28 @@ npx expo run:android            # or: npx eas-cli@latest build --profile develop
 npx expo start --dev-client
 ```
 
-For FCM push, put the Firebase project's `google-services.json` in this folder (it is git-ignored) and reference it
-in `app.json` (`expo.android.googleServicesFile`) before building; the server needs `PUSH_DELIVERY_MODE=fcm`.
+**FCM push (Firebase project `fyp01-885bd`):**
+- `google-services.json` sits in this folder. It is git-ignored and referenced by `app.json`
+  (`expo.android.googleServicesFile`).
+- The server needs `PUSH_DELIVERY_MODE=fcm`, `FCM_PROJECT_ID` and `FCM_SERVICE_ACCOUNT_FILE`.
+- After changing `app.json`, a native dependency or `google-services.json`, rebuild the development build:
+  `npx expo prebuild --platform android --clean`, then `npx expo run:android`.
+
+**Alarm on a killed or locked phone:**
+1. The server sends alert pushes as **high-priority data-only** messages (`kind`, `alert_id`, `alert_type`,
+   `priority`; no names or places).
+2. `index.ts` registers the background handlers (`src/notifications/backgroundAlarm.ts`) before the app renders:
+   - an `expo-task-manager` task receives the push, even when the app is killed;
+   - Notifee posts a **looping** (`FLAG_INSISTENT`), ongoing, full-screen alarm notification on the `security-alarm`
+     channel (alarm audio, rings in silent mode).
+3. The notification's **Acknowledge** button posts `/alerts/{id}/acknowledge` with the stored session. Only the
+   server's confirmation stops the siren. If the phone is offline, it keeps ringing and says so.
+4. Opening the app hands over to the in-app alarm, so an alert never rings twice.
+
+**Android settings to check on the phone:**
+- On Android 14+, allow "Full-screen notifications" for the app.
+- Allow the app to ignore battery optimisation on phones that delay pushes.
+- Grant "Do Not Disturb access" if the alarm must also bypass Do Not Disturb.
 
 ## Check it
 
@@ -46,7 +66,7 @@ npx expo-doctor
 | `src/alarm/` | Persistent alert alarm: engine (looping siren + vibration), provider (stop rule), full-screen overlay |
 | `src/calls/` | LiveKit voice adapter (degrades without native WebRTC), call state, call UI |
 | `src/offline/` | Manual-report outbox (AsyncStorage + photo files) and `/guard/sync` |
-| `src/notifications/` | Alarm notification channel, push token registration |
+| `src/notifications/` | Alarm notification channel, push token registration, the background alarm push handler and the looping alarm notification with Acknowledge (`alarmNotifications.ts`, `backgroundAlarm.ts`) |
 | `src/test/` | Jest tests and fakes |
 
 ## Device storage
@@ -63,6 +83,10 @@ npx expo-doctor
 
 ## Not verified yet
 
-No physical handset, no live LiveKit room and no live FCM delivery have been tested from this repository: they need a
-development build, LiveKit keys and a Firebase project. Access tokens have no refresh, so a Guard signs in again when
+No physical handset and no live LiveKit room have been tested from this repository. The backend's Firebase
+credentials are verified (it obtains an FCM access token), but no push has yet been delivered to a phone. The killed /
+locked-screen alarm is tested with Jest mocks only, until a development build runs on a real Android phone.
+
+Android stops an insistent sound when the notification shade is pulled down. The notification then stays, ongoing,
+with its Acknowledge button. Access tokens have no refresh, so a Guard signs in again when
 the server's `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` (30 by default) runs out.

@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.domain.entities.notification import Notification
 
@@ -16,6 +16,9 @@ class NotificationResponse(BaseModel):
     manual_report_id: UUID | None
     subject_user_id: UUID | None
     camera_id: UUID | None = None
+    camera_code: str | None = Field(
+        default=None, description="The camera's location-based Camera ID when the notification was created (D-029)"
+    )
     incident_id: UUID | None = None
     created_at: datetime
     read_at: datetime | None
@@ -30,6 +33,7 @@ class NotificationResponse(BaseModel):
             manual_report_id=n.manual_report_id,
             subject_user_id=n.subject_user_id,
             camera_id=n.camera_id,
+            camera_code=n.camera_code,
             incident_id=n.incident_id,
             created_at=n.created_at,
             read_at=n.read_at,

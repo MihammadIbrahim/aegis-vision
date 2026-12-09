@@ -37,7 +37,8 @@ export function canManagePersonnel(role: Role | undefined): boolean {
   return role === "ADMIN";
 }
 
-/** The read-only personnel directory, basic details and restricted-area authorizations. */
+/** Restricted-area authorizations (read-only for Supervisors). Since D-030 the Personnel pages themselves are for
+ * Organization Admins only (with the page unlock). */
 export function canViewPersonnel(role: Role | undefined): boolean {
   return role === "ADMIN" || role === "SUPERVISOR";
 }
@@ -131,7 +132,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     label: "People",
     items: [
-      { to: "/personnel", label: "Personnel Directory", adminOnly: false, icon: Users },
+      { to: "/personnel", label: "Personnel Directory", adminOnly: true, icon: Users }, // Admin-only since D-030
       { to: "/restricted-access", label: "Restricted-Area Access", adminOnly: false, icon: ShieldCheck },
     ],
   },

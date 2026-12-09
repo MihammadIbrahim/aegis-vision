@@ -111,7 +111,8 @@ describe("Admin dashboard", () => {
   it("shows the organization, operations, staff and site figures from the API", async () => {
     const calls = mockApi([
       { method: "GET", url: /\/organization-admin\/dashboard$/, body: ADMIN_SUMMARY },
-      { method: "GET", url: /\/personnel\?status=ACTIVE&limit=1&offset=0$/, body: { items: [], total: 42, limit: 1, offset: 0 } },
+      // The member counter (D-030): counts only, no unlock needed.
+      { method: "GET", url: /\/personnel\/summary$/, body: { total_members: 42, last_used_id: 42, next_id: 43 } },
       ...shared(),
     ]);
     renderAs("ADMIN", <DashboardPage />);
@@ -141,7 +142,7 @@ describe("Admin dashboard", () => {
     mockApi([
       { method: "GET", url: /\/organization-admin\/dashboard$/, body: {
         ...ADMIN_SUMMARY, admin: { ...ADMIN_SUMMARY.admin, is_main_admin: false }, summary: { ...ADMIN_SUMMARY.summary, pending_campus_requests: null } } },
-      { method: "GET", url: /\/personnel\?/, body: { items: [], total: 0, limit: 1, offset: 0 } },
+      { method: "GET", url: /\/personnel\/summary$/, body: { total_members: 0, last_used_id: null, next_id: 1 } },
       ...shared(),
     ]);
     renderAs("ADMIN", <DashboardPage />);

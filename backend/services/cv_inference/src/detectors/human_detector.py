@@ -1,4 +1,11 @@
-"""Human (person) detection with a pretrained YOLOX model in ONNX format (decision D-015).
+"""Human (person) detection, two model formats (decisions D-015, D-031):
+
+* ``YoloxHumanDetector`` (default and fallback): the pretrained YOLOX-Tiny below, 416 × 416, BGR 0–255.
+* ``UltralyticsHumanDetector``: a YOLO11 model fine-tuned on single-class ``person`` CCTV data in ``ml_training``
+  (``train_human_detector.py``, 640 × 640) and exported to ONNX + ``manifest.json`` (``CV_HUMAN_MANIFEST``). It
+  uses exactly the training pre- and post-processing (``ultralytics_onnx.py``: centred letterbox with grey 114,
+  RGB, ``× 1/255``, class-aware NMS at the manifest's ``nms_iou``), the manifest's calibrated person threshold
+  (``score_person`` or ``score``) and the checksum check; its person boxes go to ByteTrack like YOLOX's.
 
 Model: YOLOX-Tiny, official ONNX export from Megvii-BaseDetection/YOLOX release 0.1.1rc0 (code
 Apache-2.0; weights COCO-trained, no separate weight licence stated: see ``weights/README.md``). The
@@ -33,6 +40,8 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from src.detectors.base_detector import DetectorError
+from src.detectors.ultralytics_onnx import UltralyticsOnnxDetector
+from src.manifest import Task
 from src.model_loader import Device, ModelAdapter, ModelLoadError, OnnxRuntimeAdapter
 from src.schemas import BoundingBox, Detection, Frame, ModelInfo
 
@@ -208,9 +217,14 @@ class YoloxHumanDetector:
             adapter = OnnxRuntimeAdapter(model_file, self.info, device=device)
             self._check_signature(adapter)
         self.adapter = adapter
+        self.score_threshold = score_threshold
         self._decoder = YoloxDecoder(
             self.spec, score_threshold=score_threshold, nms_iou=nms_iou, max_detections=max_detections
         )
+
+    @property
+    def rule_thresholds(self) -> dict[str, float]:
+        return {PERSON: self.score_threshold}
 
     def _check_signature(self, adapter: OnnxRuntimeAdapter) -> None:
         inputs = adapter.input_details()
@@ -236,3 +250,37 @@ class YoloxHumanDetector:
 
     def close(self) -> None:
         self.adapter.close()
+
+
+class UltralyticsHumanDetector(UltralyticsOnnxDetector):
+    """``Detector`` for persons from a fine-tuned YOLO11 ONNX model + manifest (task ``human_detection``). Only the
+    ``person`` class is reported; a multi-class model's other classes are dropped."""
+
+    task: Task = "human_detection"
+    purpose = "Person detection"
+
+    def __init__(
+        self,
+        manifest_path: Path | str,
+        *,
+        score_threshold: float | None = None,
+        nms_iou: float | None = None,
+        max_detections: int = 100,
+        device: Device = "cpu",
+        verify_checksum: bool = True,
+        adapter: ModelAdapter | None = None,
+    ) -> None:
+        super().__init__(
+            manifest_path,
+            thresholds={PERSON: score_threshold} if score_threshold is not None else None,
+            nms_iou=nms_iou,
+            max_detections=max_detections,
+            device=device,
+            verify_checksum=verify_checksum,
+            adapter=adapter,
+            keep_labels=(PERSON,),
+        )
+
+    @property
+    def score_threshold(self) -> float:
+        return self.class_thresholds[PERSON]

@@ -32,6 +32,7 @@ from src.domain.entities.user import User
 from src.domain.repositories.i_organization_registration_repo import OtpLimits
 from src.domain.repositories.i_staff_account_repo import SupervisorProfile
 from src.infrastructure.database.connection import bind_actor
+from src.infrastructure.database.repositories.audit_log_repository import SqlOrganizationAuditLog
 from src.infrastructure.database.repositories.supervisor_profile_repository import (
     SqlSupervisorProfileRepository,
 )
@@ -131,7 +132,13 @@ async def verify_changes(
     change_id: UUID, body: VerifyProfileChangeRequest, request: Request, supervisor: SupervisorDep, session: SessionDep
 ) -> ProfileChangedResponse:
     repository = SqlSupervisorProfileRepository(session)
-    signed_out = await VerifyProfileChange(repository, request.app.state.otp_codec, SqlTransaction(session)).execute(
+    signed_out = await VerifyProfileChange(
+        repository,
+        request.app.state.otp_codec,
+        SqlTransaction(session),
+        actor=supervisor,
+        audit=SqlOrganizationAuditLog(session),
+    ).execute(
         change_id, body.otp, body.new_email_otp
     )
     # The commit ended the transaction, and with it the Row-Level Security binding: bind again to read back.

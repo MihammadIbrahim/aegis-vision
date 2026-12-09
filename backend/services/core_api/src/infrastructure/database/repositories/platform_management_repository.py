@@ -289,5 +289,20 @@ class SqlPlatformManagementRepository:
         ).one()
         return {"version": row.version, "size_bytes": int(row.size_bytes), "extensions": list(row.extensions or [])}
 
+    async def worker_activity(self, recent_seconds: int) -> dict[str, Any]:
+        """Counts only (migration 0035): cameras the ingestion service and the vision workers reported on recently,
+        and their latest report time. No organization, camera or place."""
+        row = (
+            await self._session.execute(
+                text("SELECT * FROM platform_worker_activity(:recent)"), {"recent": recent_seconds}
+            )
+        ).one()
+        return {
+            "ingestion_cameras_recent": int(row.ingestion_cameras_recent or 0),
+            "ingestion_last_report": row.ingestion_last_report,
+            "vision_cameras_recent": int(row.vision_cameras_recent or 0),
+            "vision_last_report": row.vision_last_report,
+        }
+
     async def ping(self) -> None:
         await self._session.execute(text("SELECT 1"))

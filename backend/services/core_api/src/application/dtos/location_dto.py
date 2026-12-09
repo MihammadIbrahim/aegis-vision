@@ -189,11 +189,17 @@ class GuardLocationResponse(_Frozen):
 class CameraLocationResponse(_Frozen):
     camera_id: UUID
     display_name: str
+    camera_code: str | None = Field(default=None, description="The location-based Camera ID (decision D-029)")
     location: LocationPathResponse
 
     @classmethod
     def of(cls, c: LinkedCamera) -> "CameraLocationResponse":
-        return cls(camera_id=c.camera_id, display_name=c.display_name, location=LocationPathResponse.of(c.path))
+        return cls(
+            camera_id=c.camera_id,
+            display_name=c.display_name,
+            camera_code=c.camera_code,
+            location=LocationPathResponse.of(c.path),
+        )
 
 
 class LinkedToLocationResponse(_Frozen):

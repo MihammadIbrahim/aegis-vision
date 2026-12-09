@@ -9,6 +9,12 @@
   epoch (plus CCTV augmentation applied consistently across the clip); evaluation enumerates every
   window, so clip-level and video-level metrics are both possible.
 
+Frames are fitted **whole** into ``size × size`` (``resize_mode="letterbox"``: aspect kept, the rest padded with the
+mean colour, which normalises to 0), so a fight at the edge of a wide CCTV frame stays in the clip; the old
+short-side resize + centre crop (``"center_crop"``) cut away about half of a 16:9 frame. ``cv_inference`` applies the
+same letterbox from the manifest (``resize_mode``) and builds its live clips at the manifest's ``target_fps`` from frame
+timestamps, so a clip spans the same seconds in training and on a camera.
+
 Tensors are ``C × T × H × W`` float32, normalised with the Kinetics-400 mean/std used by the
 torchvision video models (``models/fight_models.py``).
 
@@ -16,7 +22,11 @@ Dataset layouts (see ``datasets/README.md`` for sources and licences):
     rwf2000:  <root>/{train,val}/{Fight,NonFight}/*.avi            (the authors' split is kept)
     rlvs:     <root>/{Violence,NonViolence}/*.mp4                   (no official split: hashed split)
     ucfcrime: <root>/<Category>/*.mp4; Fighting + Assault (+ Abuse, Robbery if enabled) → violence,
-              Normal_Videos_* → non-violence; other anomaly classes are excluded by default
+              Normal_Videos_* → non-violence; other anomaly classes are excluded by default.
+              UCF-Crime labels whole videos, and most of a "Fighting" video is not a fight: violence videos are used
+              **only** with temporal annotations (``ucf_annotations``: the dataset's
+              Temporal_Anomaly_Annotation_for_Testing_Videos.txt or a file in the same format), and their clips are
+              drawn from inside the annotated segments. Unannotated violence videos are left out.
     folders:  <root>/{train,val,test}/{<positive>,<negative>}/*     (any custom dataset)
 """
 
@@ -148,6 +158,28 @@ class VideoItem:
     label: int  # 1 = violence, 0 = normal
     split: Split
     source: str = ""
+    # Violent segments as (first frame, last frame) in the video's own frame numbers; empty = the whole video is
+    # usable for its label. Clips of a video with segments are drawn so that their centre lies inside a segment.
+    segments: tuple[tuple[int, int], ...] = ()
+
+
+def read_temporal_annotations(path: Path) -> dict[str, tuple[tuple[int, int], ...]]:
+    """UCF-Crime's ``Temporal_Anomaly_Annotation_for_Testing_Videos.txt`` format, one video per line:
+    ``<file name> [<category>] <start> <end> [<start> <end> …]``; ``-1`` pairs are unused. Returns
+    ``{file name: ((start, end), …)}`` for videos with at least one valid segment."""
+    annotations: dict[str, tuple[tuple[int, int], ...]] = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        tokens = line.split()
+        if not tokens or tokens[0].startswith("#"):
+            continue
+        numbers = [t for t in tokens[1:] if t.lstrip("-").isdigit()]
+        values = [int(t) for t in numbers]
+        segments = tuple(
+            (start, end) for start, end in zip(values[0::2], values[1::2], strict=False) if start >= 0 and end > start
+        )
+        if segments:
+            annotations[tokens[0]] = segments
+    return annotations
 
 
 UCF_VIOLENCE = ("Fighting", "Assault")
@@ -166,6 +198,7 @@ def list_videos(
     ratios: Sequence[float] = (0.7, 0.15, 0.15),
     seed: int = 42,
     ucf_extended: bool = False,
+    ucf_annotations: Path | None = None,
     positive_names: Sequence[str] = ("Fight", "Violence", "fight", "violence", "positive"),
 ) -> list[VideoItem]:
     root = Path(root)
@@ -201,6 +234,7 @@ def list_videos(
                 items.append(VideoItem(p, label, split, "rlvs"))  # type: ignore[arg-type]
     elif layout == "ucfcrime":
         violence = UCF_VIOLENCE_EXTENDED if ucf_extended else UCF_VIOLENCE
+        annotated = read_temporal_annotations(ucf_annotations) if ucf_annotations is not None else {}
         for folder in sorted(p for p in root.iterdir() if p.is_dir()):
             if folder.name in violence:
                 label = 1
@@ -209,8 +243,13 @@ def list_videos(
             else:
                 continue
             for p in _videos(folder):
+                segments: tuple[tuple[int, int], ...] = ()
+                if label == 1:
+                    segments = annotated.get(p.name, ())
+                    if not segments:
+                        continue  # a weak, whole-video label: most of its windows show no violence
                 split = ("train", "val", "test")[stable_split(p.name, ratios, seed)]
-                items.append(VideoItem(p, label, split, "ucfcrime"))  # type: ignore[arg-type]
+                items.append(VideoItem(p, label, split, "ucfcrime", segments))  # type: ignore[arg-type]
     elif layout == "folders":
         for split in ("train", "val", "test"):
             split_dir = root / split
@@ -237,14 +276,19 @@ def split_counts(items: Sequence[VideoItem]) -> dict[str, dict[str, int]]:
 # --- Dataset ---------------------------------------------------------------------------------------------------
 
 
+ResizeMode = Literal["letterbox", "center_crop"]
+
+
 @dataclass(frozen=True)
 class ClipSpec:
     clip_len: int = 16
-    target_fps: float = 8.0
-    size: int = 160  # frames are resized so the short side is ``resize_short`` and centre/random-cropped to size×size
-    resize_short: int = 182
+    target_fps: float = 5.0  # = cv_inference's default CV_SAMPLE_FPS; live clips are resampled to it by timestamp
+    size: int = 224  # model input is size × size
+    resize_short: int = 256  # only for resize_mode="center_crop" (legacy)
     windows_per_video_eval: int = 5  # evaluation: evenly spaced windows (all windows if fewer fit)
     clip_stride_seconds: float = 1.0  # minimum spacing between evaluation windows
+    resize_mode: ResizeMode = "letterbox"  # whole frame, aspect kept; "center_crop" = short side + centre crop
+    train_min_area: float = 0.8  # training: random crop keeping at least this share of the frame (same aspect)
 
 
 @dataclass(frozen=True)
@@ -260,6 +304,38 @@ def _resize_short(frames: np.ndarray, short: int) -> np.ndarray:
     if (new_w, new_h) == (w, h):
         return frames
     return np.stack([cv2.resize(f, (new_w, new_h), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR) for f in frames])
+
+
+def pad_colour(mean: Sequence[float] = KINETICS_MEAN, scale: float = 1 / 255) -> tuple[int, int, int]:
+    """The RGB pixel that normalises to 0 (the mean colour): letterbox padding carries no signal."""
+    r, g, b = (int(np.clip(round(m / scale), 0, 255)) for m in mean)
+    return r, g, b
+
+
+def letterbox_frames(frames: np.ndarray, size: int, pad: Sequence[int]) -> np.ndarray:
+    """(T, H, W, 3) → (T, size, size, 3): the whole frame scaled to fit, centred, the rest filled with ``pad``.
+    Identical to ``cv_inference``'s ``letterbox_square`` (same rounding, interpolation and placement)."""
+    t, h, w, _ = frames.shape
+    scale = size / max(h, w)
+    new_w, new_h = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    out = np.empty((t, size, size, 3), dtype=frames.dtype)
+    out[:] = np.asarray(pad, dtype=frames.dtype)
+    top, left = (size - new_h) // 2, (size - new_w) // 2
+    for i, frame in enumerate(frames):
+        out[i, top : top + new_h, left : left + new_w] = cv2.resize(frame, (new_w, new_h), interpolation=interpolation) if (new_w, new_h) != (w, h) else frame
+    return out
+
+
+def _random_area_crop(frames: np.ndarray, min_area: float, rng: random.Random) -> np.ndarray:
+    """Training jitter: a random crop with the frame's aspect ratio keeping ``min_area``–100 % of the frame."""
+    if min_area >= 1.0:
+        return frames
+    _, h, w, _ = frames.shape
+    side = float(np.sqrt(rng.uniform(min_area, 1.0)))
+    ch, cw = max(1, int(round(h * side))), max(1, int(round(w * side)))
+    y, x = rng.randint(0, h - ch), rng.randint(0, w - cw)
+    return frames[:, y : y + ch, x : x + cw]
 
 
 def _crop(frames: np.ndarray, size: int, *, random_position: bool, rng: random.Random) -> np.ndarray:
@@ -324,6 +400,19 @@ class ClipDataset(Dataset[tuple[torch.Tensor, int, int]]):
         step = max(1.0, meta.fps / self.spec.target_fps)
         return int(math.ceil((self.spec.clip_len - 1) * step)) + 1
 
+    def _start_range(self, item: VideoItem, meta: VideoMeta) -> list[tuple[int, int]]:
+        """Allowed start frames (inclusive ranges). With annotated segments, the clip's centre must lie inside one."""
+        span = self._span_frames(meta)
+        last_start = max(0, meta.frames - span)
+        if not item.segments:
+            return [(0, last_start)]
+        ranges = []
+        for first, last in item.segments:
+            low = max(0, min(last_start, first - span // 2))
+            high = max(0, min(last_start, min(last, meta.frames - 1) - span // 2))
+            ranges.append((low, max(low, high)))
+        return ranges
+
     def _build_samples(self) -> None:
         self.samples = []
         for video_index in range(len(self.items)):
@@ -331,10 +420,8 @@ class ClipDataset(Dataset[tuple[torch.Tensor, int, int]]):
                 self.samples.append(ClipSample(video_index, -1))  # start chosen per epoch
                 continue
             meta = self.meta(video_index)
-            span = self._span_frames(meta)
-            last_start = max(0, meta.frames - span)
             stride_frames = max(1, int(round(self.spec.clip_stride_seconds * meta.fps)))
-            possible = list(range(0, last_start + 1, stride_frames)) or [0]
+            possible = sorted({start for low, high in self._start_range(self.items[video_index], meta) for start in range(low, high + 1, stride_frames)}) or [0]
             if len(possible) > self.spec.windows_per_video_eval:
                 picks = np.linspace(0, len(possible) - 1, self.spec.windows_per_video_eval).round().astype(int)
                 possible = [possible[i] for i in picks]
@@ -358,17 +445,33 @@ class ClipDataset(Dataset[tuple[torch.Tensor, int, int]]):
         rng = random.Random(self._seed * 1_000_003 + self._epoch * 7919 + index)
         start = sample.start_frame
         if start < 0:
-            start = rng.randint(0, max(0, meta.frames - self._span_frames(meta)))
+            low, high = _pick_range(self._start_range(item, meta), rng)
+            start = rng.randint(low, high)
         indices = self.reader.frame_indices(meta, start, self.spec.clip_len, self.spec.target_fps)
         frames = self.reader.read_frames(item.path, indices)
-        frames = _resize_short(frames, self.spec.resize_short)
-        frames = _crop(frames, self.spec.size, random_position=self.train, rng=rng)
+        frames = prepare_frames(frames, self.spec, train=self.train, rng=rng)
         if self.train:
             if rng.random() < 0.5:
                 frames = np.ascontiguousarray(frames[:, :, ::-1])
             if self._augment is not None:
                 frames = self._augment(frames)
         return to_tensor(frames), item.label, sample.video_index
+
+
+def _pick_range(ranges: Sequence[tuple[int, int]], rng: random.Random) -> tuple[int, int]:
+    weights = [high - low + 1 for low, high in ranges]
+    return ranges[rng.choices(range(len(ranges)), weights=weights)[0]]
+
+
+def prepare_frames(frames: np.ndarray, spec: ClipSpec, *, train: bool = False, rng: random.Random | None = None) -> np.ndarray:
+    """RGB uint8 frames → (T, size, size, 3) as the model sees them (before normalisation)."""
+    rng = rng or random.Random(0)
+    if spec.resize_mode == "letterbox":
+        if train:
+            frames = _random_area_crop(frames, spec.train_min_area, rng)
+        return letterbox_frames(frames, spec.size, pad_colour())
+    frames = _resize_short(frames, spec.resize_short)
+    return _crop(frames, spec.size, random_position=train, rng=rng)
 
 
 def collate_clips(batch: Sequence[tuple[torch.Tensor, int, int]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

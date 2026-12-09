@@ -3,7 +3,9 @@
     python -m src.main [--once] [--log-level INFO]
 
 Every ``RETENTION_INTERVAL_SECONDS``: purge expired routine recordings (as the Core API lists them),
-sweep orphan recording files and stale CV spool frames, measure the disk and report it. The
+sweep orphan recording files and stale CV spool frames, measure the disk and report it. Every
+``RETENTION_SNAPSHOT_PURGE_INTERVAL_SECONDS`` (hourly): ask the Core API to erase detector snapshots past
+their 24-hour staging period (decision D-032; alert rows and the vault are never touched). The
 evidence tier is never read or written by this process.
 """
 
@@ -76,12 +78,17 @@ class CoreApi:
         """AI chatbot sessions inactive for longer than the API's AI_CHAT_RETENTION_DAYS (decision D-027)."""
         return int(self._call("POST", "/internal/assistant/purge-expired").json()["deleted"])
 
+    def purge_alert_snapshots(self) -> int:
+        """Temporary detector snapshots past their 24-hour staging period and any ML-review hold (decision D-032;
+        the API erases the files and marks the alerts; it never deletes a row or touches the vault)."""
+        return int(self._call("POST", "/internal/alerts/purge-snapshots").json()["expired"])
+
     def report_disk(self, total: int, used: int, free: int) -> dict[str, object]:
         body = {"total_bytes": total, "used_bytes": used, "free_bytes": free}
         return dict(self._call("POST", "/internal/storage/report", json=body).json())
 
 
-def run_once(settings: RetentionSettings, api: CoreApi) -> CleanupReport:
+def run_once(settings: RetentionSettings, api: CoreApi, *, purge_snapshots: bool = False) -> CleanupReport:
     report = CleanupReport()
     cleaner = RecordingsCleaner(settings.recordings_root, api, batch_size=settings.batch_size)
     try:
@@ -98,6 +105,11 @@ def run_once(settings: RetentionSettings, api: CoreApi) -> CleanupReport:
         report.chat_sessions_removed = api.purge_chat_sessions()
     except CoreApiError as error:
         report.errors.append(f"AI chat sessions: {error}")
+    if purge_snapshots:
+        try:
+            report.alert_snapshots_expired = api.purge_alert_snapshots()
+        except CoreApiError as error:
+            report.errors.append(f"Alert snapshots: {error}")
     clean_frame_spool(settings.frames_root, settings.spool_max_age_seconds, report)
     usage = measure(settings.storage_root)
     try:
@@ -109,15 +121,21 @@ def run_once(settings: RetentionSettings, api: CoreApi) -> CleanupReport:
     sizes = tier_sizes(settings.storage_root)
     log.info(
         "disk %.1f%% used (%s); deleted %d expired files (%d missing, %d refused), purged %d rows, "
-        "spool -%d, dirs -%d, Re-ID observations -%d, chat sessions -%d; tiers: %s; errors: %d",
+        "spool -%d, dirs -%d, Re-ID observations -%d, chat sessions -%d, staging snapshots -%d; tiers: %s; "
+        "errors: %d",
         usage.percent_used, level, report.deleted_files, report.missing_files, report.refused_paths,
         report.purged_rows, report.spool_removed, report.empty_dirs_removed, report.reid_observations_removed,
-        report.chat_sessions_removed,
+        report.chat_sessions_removed, report.alert_snapshots_expired,
         ", ".join(f"{k}={v >> 20} MiB" for k, v in sizes.items()), len(report.errors),
     )  # fmt: skip
-    for error in report.errors:
-        log.warning("retention: %s", error)
+    for problem in report.errors:
+        log.warning("retention: %s", problem)
     return report
+
+
+def snapshot_purge_due(last: float | None, now: float, interval: float) -> bool:
+    """The staging-snapshot purge runs on the first pass, then at most once per interval (hourly)."""
+    return last is None or now - last >= interval
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -140,10 +158,14 @@ def main(argv: list[str] | None = None) -> int:
         settings.interval_seconds,
         settings.storage_root,
     )
+    last_snapshot_purge: float | None = None
     try:
         while not stop.is_set():
             started = time.monotonic()
-            run_once(settings, api)
+            purge = snapshot_purge_due(last_snapshot_purge, started, settings.snapshot_purge_interval_seconds)
+            run_once(settings, api, purge_snapshots=purge)
+            if purge:
+                last_snapshot_purge = started
             if args.once:
                 break
             stop.wait(max(1.0, settings.interval_seconds - (time.monotonic() - started)))

@@ -4,10 +4,12 @@
 // quick scanning and is hidden from screen readers (the label is read instead).
 import {
   Archive,
+  ArrowLeftRight,
   Ban,
   Bell,
   LogOut,
   MapPin,
+  MapPinOff,
   Radio,
   Building2,
   Mail,
@@ -96,6 +98,10 @@ const LOOKS: Record<string, StatusLook> = {
   LEFT: { tone: "inactive", label: "Left", icon: LogOut },
   STANDBY: { tone: "responding", label: "Standby", icon: Radio },
   STATIONED: { tone: "acknowledged", label: "Stationed", icon: MapPin },
+  // Camera inventory (decision D-029): ASSIGNED to a location with a Camera ID, or UNASSIGNED; history actions.
+  ASSIGNED: { tone: "resolved", label: "Assigned", icon: MapPin },
+  UNASSIGNED: { tone: "unknown", label: "Unassigned", icon: MapPinOff },
+  REASSIGNED: { tone: "acknowledged", label: "Reassigned", icon: ArrowLeftRight },
   // Camera connection (decision D-023): reported by the ingestion service or a health check.
   ONLINE: { tone: "resolved", label: "Online", icon: Radio },
   OFFLINE: { tone: "critical", label: "Offline", icon: CircleX },

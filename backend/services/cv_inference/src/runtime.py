@@ -1,9 +1,13 @@
 """Connections between a running vision worker and the Core API (decision D-024).
 
 * ``AiConfigWatcher``: asks ``GET /internal/cameras/{id}/ai-config`` which modules this camera may run now
-  (platform AND campus AND camera, set on the AI Configuration page), every ``poll_seconds``, and reports
-  what it runs with ``POST /internal/cameras/{id}/ai-status`` (modules, frames per second, last error).
-  When the Core API cannot be reached the last known answer stays; before any answer nothing is allowed.
+  (platform AND campus AND camera, set on the AI Configuration page) and its operating settings (confidence
+  threshold, frames sampled per second, detection cooldown), every ``poll_seconds``, and reports what it runs with
+  ``POST /internal/cameras/{id}/ai-status`` (modules, frames per second, last error). The modules reported are the
+  allowed ones **whose models this worker actually loaded** (``available``), never a module it cannot run. When the
+  Core API cannot be reached the last known answer stays; before any answer nothing is allowed. Listeners
+  (``on_change``) get every new configuration: ``CameraSettingsApplier`` applies the camera's settings to the
+  running rules and frame source.
 * ``GatedDetector`` (decision D-028): asks the camera's configuration **before** each model runs and skips the
   models of modules the camera may not run, so a disabled module costs no inference: the weapon detector runs only
   with weapon detection, the fight classifier (and its clip buffer, cleared when switched off) only with
@@ -16,6 +20,11 @@
   fractions of the frame, labels, confidences, track IDs, capture time). Written atomically.
 * ``HttpObservationSink``: sends each Re-ID observation (512-number vector + person crop) to
   ``POST /internal/reid/observations``; refused cameras (Re-ID off) are counted, not retried.
+* Known / Unknown recognition (decision D-030): with face recognition on, persons are detected even when human
+  detection is off (their boxes carry the identity on the overlay); each person box on the overlay gets
+  ``identity`` KNOWN (with the matched member's internal ID, which the Core API turns into the current Member ID),
+  UNKNOWN (a clear face that matches no member) or UNDETERMINED (no usable face yet: shown without a label).
+  ``restricted_area`` detections (an UNKNOWN person in a restricted area) belong to face recognition.
 All calls use the service token (``CV_SERVICE_TOKEN``), never a user token.
 """
 
@@ -28,14 +37,15 @@ import os
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
 import httpx
 
 from src.detectors.base_detector import Detector
+from src.rules import EventRules, RuleConfig
 from src.schemas import Detection, Frame, Track
 
 logger = logging.getLogger(__name__)
@@ -43,6 +53,9 @@ logger = logging.getLogger(__name__)
 # Which module a detection label belongs to.
 PERSON_LABELS = frozenset({"person"})
 FIGHT_LABELS = frozenset({"fight", "violence", "fight_violence"})
+RESTRICTED_LABELS = frozenset({"restricted_area"})
+# Modules that need persons detected even while human detection itself is off.
+PERSON_CONSUMERS = ("person_reid", "face_recognition")
 
 
 def module_of(label: str) -> str:
@@ -51,26 +64,36 @@ def module_of(label: str) -> str:
         return "human_detection"
     if name in FIGHT_LABELS:
         return "fight_detection"
+    if name in RESTRICTED_LABELS:
+        return "face_recognition"
     return "weapon_detection"
 
 
 def modules_served(detector: Detector) -> frozenset[str]:
-    """The modules a model's detections serve. Person detections feed both human detection and Re-ID crops."""
+    """The modules a model's detections serve. Person detections feed human detection, Re-ID crops and Known /
+    Unknown recognition."""
     served: set[str] = set()
     for label in detector.info.labels:
         module = module_of(label)
         served.add(module)
         if module == "human_detection":
-            served.add("person_reid")
+            served.update(PERSON_CONSUMERS)
     return frozenset(served)
 
 
-@dataclass
+@dataclass(frozen=True)
 class CameraConfig:
     organization_id: UUID
     campus_id: UUID
     modules: frozenset[str]
-    confidence_threshold: float = 0.5
+    confidence_threshold: float | None = None  # the default for labels without a calibrated threshold
+    frame_sample_fps: float | None = None
+    detection_cooldown_seconds: float | None = None
+
+
+def _number(body: dict[str, Any], key: str) -> float | None:
+    value = body.get(key)
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
 
 @dataclass
@@ -83,6 +106,9 @@ class AiConfigWatcher:
     clock: Callable[[], float] = time.monotonic
     config: CameraConfig | None = None
     last_error: str | None = None
+    # The modules whose models this worker loaded; None = not known (report every allowed module).
+    available: frozenset[str] | None = None
+    listeners: list[Callable[[CameraConfig], None]] = field(default_factory=list)
     _checked_at: float | None = field(default=None, repr=False)
     _frames: int = field(default=0, repr=False)
     _window_started: float | None = field(default=None, repr=False)
@@ -99,13 +125,19 @@ class AiConfigWatcher:
             response = self.client.get(f"/api/v1/internal/cameras/{self.camera_id}/ai-config", headers=self._headers())
             if response.status_code == 200:
                 body = response.json()
+                previous = self.config
                 self.config = CameraConfig(
                     UUID(body["organization_id"]),
                     UUID(body["campus_id"]),
                     frozenset(body["modules"]),
-                    float(body.get("confidence_threshold", 0.5)),
+                    _number(body, "confidence_threshold"),
+                    _number(body, "frame_sample_fps"),
+                    _number(body, "detection_cooldown_seconds"),
                 )
                 self.last_error = None
+                if self.config != previous:
+                    for listener in self.listeners:
+                        listener(self.config)
             else:
                 self.last_error = f"AI configuration refused ({response.status_code})"
                 logger.warning("%s for camera %s", self.last_error, self.camera_id)
@@ -118,6 +150,17 @@ class AiConfigWatcher:
     def allows(self, module: str) -> bool:
         return self.config is not None and module in self.config.modules
 
+    def on_change(self, listener: Callable[[CameraConfig], None]) -> None:
+        """Calls ``listener`` now (with the current configuration, if any) and on every change."""
+        self.listeners.append(listener)
+        if self.config is not None:
+            listener(self.config)
+
+    def running(self) -> list[str]:
+        """The modules running now: allowed for the camera and loaded by this worker."""
+        allowed = self.config.modules if self.config else frozenset()
+        return sorted(allowed if self.available is None else allowed & self.available)
+
     def count_frame(self) -> None:
         if self._window_started is None:
             self._window_started = self.clock()
@@ -126,7 +169,7 @@ class AiConfigWatcher:
     def report(self, running: Sequence[str] | None = None) -> None:
         elapsed = (self.clock() - self._window_started) if self._window_started is not None else 0.0
         fps = round(self._frames / elapsed, 2) if elapsed > 0 else None
-        modules = sorted(running if running is not None else (self.config.modules if self.config else []))
+        modules = sorted(running) if running is not None else self.running()
         try:
             self.client.post(
                 f"/api/v1/internal/cameras/{self.camera_id}/ai-status",
@@ -136,6 +179,50 @@ class AiConfigWatcher:
         except httpx.HTTPError as error:
             logger.warning("could not report the AI status: %s", type(error).__name__)
         self._frames, self._window_started = 0, self.clock()
+
+
+class CameraSettingsApplier:
+    """``AiConfigWatcher`` listener: applies the camera's settings to the running worker.
+
+    * ``confidence_threshold`` → the rules' default threshold, for labels **without** a calibrated threshold. A
+      model's calibrated thresholds (weapon ``score_<label>``, fight ``violence_probability``, from the manifests)
+      and explicit ``CV_CLASS_THRESHOLDS`` stay in ``base.thresholds`` and win.
+    * ``detection_cooldown_seconds`` → the rules' cooldown, kept below the Core API's alert de-duplication window
+      (``CV_BACKEND_DEDUP_SECONDS``) so a continuing event never opens a second alert.
+    * ``frame_sample_fps`` → the frame source's sampling rate (``set_sample_fps``).
+    """
+
+    def __init__(
+        self, rules: EventRules, base: RuleConfig, *, backend_dedup_seconds: float, source: object | None = None
+    ) -> None:
+        self.rules = rules
+        self.base = base
+        self.dedup = backend_dedup_seconds
+        self.source = source
+
+    def __call__(self, config: CameraConfig) -> None:
+        default = self.base.default_threshold
+        if config.confidence_threshold is not None:
+            default = config.confidence_threshold
+        cooldown = (
+            config.detection_cooldown_seconds
+            if config.detection_cooldown_seconds is not None
+            else self.base.cooldown_seconds
+        )
+        if self.dedup and cooldown >= self.dedup:
+            logger.info(
+                "camera cooldown %.0f s is not below the backend's %.0f s de-duplication window; using %.0f s",
+                cooldown,
+                self.dedup,
+                self.dedup - 1,
+            )
+            cooldown = max(0.0, self.dedup - 1)
+        self.rules.reconfigure(
+            replace(self.base, default_threshold=min(1.0, max(0.0, default)), cooldown_seconds=max(0.0, cooldown))
+        )
+        setter = getattr(self.source, "set_sample_fps", None)
+        if config.frame_sample_fps and callable(setter):
+            setter(config.frame_sample_fps)
 
 
 class GatedDetector:
@@ -156,8 +243,8 @@ class GatedDetector:
         module = module_of(label)
         if self._watcher.allows(module):
             return True
-        # Re-ID without human detection: persons are needed for the Re-ID crops (hidden from the overlay).
-        return module == "human_detection" and self._watcher.allows("person_reid")
+        # Re-ID or recognition without human detection: persons are still needed (Re-ID crops, face matching).
+        return module == "human_detection" and any(self._watcher.allows(m) for m in PERSON_CONSUMERS)
 
     def detect(self, frame: Frame) -> list[Detection]:
         self._watcher.refresh()
@@ -192,13 +279,36 @@ def _atomic_write(target: Path, data: bytes) -> None:
         raise
 
 
+class IdentitySource(Protocol):
+    """Known / Unknown recognition (``face.face_verifier.MemberRecognizer``)."""
+
+    def active(self) -> bool: ...
+
+    def identity(self, camera_id: UUID, track_id: int) -> tuple[str, UUID | None] | None:
+        """KNOWN / UNKNOWN / UNDETERMINED and the matched member's internal ID; None when not checked yet."""
+        ...
+
+
 class OverlayWriter:
     """``TrackObserver``: the newest detections for the Live page's overlay."""
 
-    def __init__(self, storage_root: Path, watcher: AiConfigWatcher) -> None:
+    def __init__(self, storage_root: Path, watcher: AiConfigWatcher, identities: IdentitySource | None = None) -> None:
         self._root = storage_root
         self._watcher = watcher
+        self._identities = identities
         self.written = 0
+
+    def _shown(self, label: str) -> bool:
+        module = module_of(label)
+        if label.lower() in RESTRICTED_LABELS:
+            return False  # the restricted-area event repeats a person box that is drawn already
+        if module == "human_detection":
+            # Persons are drawn with human detection, or with their Known / Unknown label while recognition runs.
+            return self._watcher.allows(module) or self._recognising()
+        return self._watcher.allows(module)
+
+    def _recognising(self) -> bool:
+        return self._identities is not None and self._identities.active() and self._watcher.allows("face_recognition")
 
     def _path(self, camera_id: UUID) -> Path | None:
         config = self._watcher.config
@@ -212,24 +322,31 @@ class OverlayWriter:
             return
         height, width = frame.image.shape[:2]
         detections: list[dict[str, Any]] = []
+        recognising = self._recognising()
         for track in tracks:
-            if not self._watcher.allows(module_of(track.detection.label)):
+            if not self._shown(track.detection.label):
                 continue  # e.g. persons detected only for Re-ID crops while human detection is off
             box = track.detection.box
-            detections.append(
-                {
-                    "label": track.detection.label,
-                    "confidence": round(track.detection.confidence, 4),
-                    "box": [
-                        round(max(0.0, box.x1 / width), 4),
-                        round(max(0.0, box.y1 / height), 4),
-                        round(min(1.0, box.x2 / width), 4),
-                        round(min(1.0, box.y2 / height), 4),
-                    ],
-                    "track_id": track.track_id if track.confirmed else None,
-                    "module": module_of(track.detection.label),
-                }
-            )
+            item: dict[str, Any] = {
+                "label": track.detection.label,
+                "confidence": round(track.detection.confidence, 4),
+                "box": [
+                    round(max(0.0, box.x1 / width), 4),
+                    round(max(0.0, box.y1 / height), 4),
+                    round(min(1.0, box.x2 / width), 4),
+                    round(min(1.0, box.y2 / height), 4),
+                ],
+                "track_id": track.track_id if track.confirmed else None,
+                "module": module_of(track.detection.label),
+            }
+            person_track = module_of(track.detection.label) == "human_detection"
+            if recognising and self._identities is not None and person_track and track.track_id is not None:
+                found = self._identities.identity(frame.camera_id, track.track_id)
+                status, person = found if found is not None else ("UNDETERMINED", None)
+                item["identity"] = status
+                if status == "KNOWN" and person is not None:
+                    item["personnel_id"] = str(person)
+            detections.append(item)
         body = {
             "camera_id": str(frame.camera_id),
             "captured_at": frame.timestamp.isoformat(),

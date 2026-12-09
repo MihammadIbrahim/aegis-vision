@@ -1,4 +1,4 @@
-import type { Alert, AlertEvent } from "./types";
+import type { Alert, AlertEvent, AlertVerdict } from "./types";
 import { formatLocationPath } from "../../lib/format";
 
 export const TYPE_OPTIONS = [
@@ -98,3 +98,17 @@ export function alertLocation(a: Alert): string {
 export function isClosed(a: Alert): boolean {
   return a.status === "RESOLVED" || a.status === "DISMISSED";
 }
+
+/** Decision D-032: why an alert was closed. Kept for offline model review; nothing is learned automatically. */
+export const VERDICT_LABELS: Record<AlertVerdict, string> = {
+  CONFIRMED_THREAT: "Confirmed threat",
+  FALSE_ALARM: "False alarm",
+  DUPLICATE: "Duplicate",
+  TEST: "Test / drill",
+};
+export const RESOLVE_VERDICTS = [{ value: "CONFIRMED_THREAT", label: "Confirmed threat (the detection was real)" }];
+export const DISMISS_VERDICTS = [
+  { value: "FALSE_ALARM", label: "False alarm (the detector was wrong)" },
+  { value: "DUPLICATE", label: "Duplicate (another alert covers it)" },
+  { value: "TEST", label: "Test / drill" },
+];

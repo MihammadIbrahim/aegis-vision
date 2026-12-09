@@ -5,6 +5,13 @@ The same ONNX model and manifest format as the vision workers (``services/cv_inf
 workers recorded. The model comes from ``ml_training`` (GPU training, not part of this repository's
 built artefacts); until ``REID_MODEL_MANIFEST`` points to one, photo search answers 503
 ``REID_MODEL_UNAVAILABLE`` and search by an observation still works.
+
+Pre-processing matches training and the workers (decision D-031): the input size comes from the manifest's input
+shape (``[batch, 3, height, width]``); the photo is resized with area averaging (Pillow ``BOX``) when it shrinks and
+bilinear when it grows (OpenCV ``INTER_AREA`` / ``INTER_LINEAR`` there); a manifest with ``embedding_tta:
+hflip_mean`` averages the mirror image inside the graph. ``version`` (``<name>-<version>``) is what the workers
+record with each observation, so searches compare only vectors of the same model. ``bands`` are the manifest's
+calibrated ``likely_match`` / ``uncertain``.
 """
 
 from __future__ import annotations
@@ -51,10 +58,14 @@ class OnnxReIdEmbedder:
         if hashlib.sha256(data).hexdigest() != manifest.get("sha256"):
             raise ReIdModelUnavailable("The Re-ID model file does not match its manifest.")
         spec = manifest["input"]
+        try:
+            height, width = (int(v) for v in spec["shape"][-2:])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ReIdModelUnavailable("The Re-ID manifest's input shape has no fixed height and width.") from error
         self._np = np
         self._session = ort.InferenceSession(data, providers=["CPUExecutionProvider"])
         self._input = str(spec["name"])
-        self._size = (int(spec["width"]), int(spec["height"]))
+        self._size = (width, height)
         self._mean = np.asarray(spec.get("mean", [0.485, 0.456, 0.406]), np.float32)
         self._std = np.asarray(spec.get("std", [0.229, 0.224, 0.225]), np.float32)
         self._scale = float(spec.get("scale", 1 / 255))
@@ -71,7 +82,10 @@ class OnnxReIdEmbedder:
 
         np = self._np
         with Image.open(io.BytesIO(image_bytes)) as image:
-            rgb = image.convert("RGB").resize(self._size, Image.Resampling.BILINEAR)
+            rgb = image.convert("RGB")
+            if rgb.size != self._size:
+                shrinking = self._size[0] * self._size[1] < rgb.size[0] * rgb.size[1]
+                rgb = rgb.resize(self._size, Image.Resampling.BOX if shrinking else Image.Resampling.BILINEAR)
             array = (np.asarray(rgb, dtype=np.float32) * self._scale - self._mean) / self._std
         tensor = np.ascontiguousarray(array.transpose(2, 0, 1)[None])
         vector = np.asarray(self._session.run(None, {self._input: tensor})[0], dtype=np.float32).reshape(-1)

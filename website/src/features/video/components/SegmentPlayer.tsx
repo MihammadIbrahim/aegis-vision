@@ -7,6 +7,7 @@ import { recordings } from "../api";
 import { formatDuration } from "../labels";
 import type { EventMarker, RecordingSegment } from "../types";
 import { SaveEvidenceDialog, type EvidenceOrigin } from "./SaveEvidenceDialog";
+import { cameraIdText } from "../../cameras/components/CameraIdLabel";
 
 /** Plays one recording segment (fetched with the session token, played from an object URL) and lets
  * staff mark in/out points to save a clip, or save the current frame as a snapshot. Markers of
@@ -64,7 +65,7 @@ export function SegmentPlayer({
     <div className="player card">
       <div className="card-head">
         <h3>
-          {segment.camera_name} · {formatDateTime(segment.started_at)}
+          {segment.camera_name} ({cameraIdText(segment.camera_code, segment.camera_id)}) · {formatDateTime(segment.started_at)}
         </h3>
         <span className="muted small">{formatDuration(segment.duration_seconds)}</span>
       </div>

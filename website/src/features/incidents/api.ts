@@ -18,6 +18,8 @@ export interface Incident {
   occurred_at: string;
   camera_id: string | null;
   camera_name: string | null;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   building_id: string | null;
   floor_id: string | null;
   area_id: string | null;
@@ -54,10 +56,19 @@ export interface LinkedAlert {
   detection_count: number;
   camera_id: string | null;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   location: string | null;
   has_snapshot: boolean;
   linked_by_name: string;
   linked_at: string;
+  /** Decision D-032: the verdict and where the alert's evidence stands. */
+  verdict?: string | null;
+  snapshot_expired?: boolean;
+  snapshot_expires_at?: string | null;
+  ml_feedback_retained_until?: string | null;
+  vault_snapshot_id?: string | null;
+  vault_clip_id?: string | null;
 }
 
 export interface LinkedReport {
@@ -78,6 +89,8 @@ export interface LinkedEvidence {
   kind: string;
   title: string;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   covers_from: string;
   covers_to: string;
   saved_by_name: string;
@@ -95,6 +108,8 @@ export interface Participant {
 export interface FootageGap {
   camera_id: string | null;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   window_from: string;
   window_to: string;
   issue: "NO_RECORDING" | "PARTIAL_RECORDING" | "CAMERA_OFFLINE" | "CAMERA_REMOVED";
@@ -117,6 +132,8 @@ export interface PersonSearchLink {
   result_id: string;
   search_id: string;
   camera_name: string;
+  /** The location-based Camera ID of that time (D-029); null while the camera was unassigned. */
+  camera_code?: string | null;
   location: string | null;
   observed_at: string;
   similarity: number;

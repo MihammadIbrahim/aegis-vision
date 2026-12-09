@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 
-import AlertDetailScreen from "../features/alerts/AlertDetailScreen";
+import AlertDetailScreen, { cameraIdText } from "../features/alerts/AlertDetailScreen";
 import DashboardScreen from "../features/alerts/DashboardScreen";
 import { mockParams, mockRouter, resetRouter } from "./routerMock";
 import { alert, fail, mockApi, ok, secureStore, setOnline, signedInRoutes, storeSession, withProviders } from "./utils";
@@ -99,6 +99,14 @@ describe("Screen 6 — alert details and actions", () => {
     expect(await screen.findByText(/Alert created · System/)).toBeTruthy();
     await fireEvent.press(screen.getByTestId("open-chat"));
     expect(mockRouter.push).toHaveBeenCalledWith(`/chat/alert/${A.id}`);
+  });
+
+  it("shows the location-based Camera ID, and the internal ID only for a camera that had none (D-029)", async () => {
+    const coded = { ...A, camera_code: "AB-F00-LOB-001" };
+    mockApi(routes({ [`GET /alerts/${A.id}`]: ok(coded) }));
+    await render(withProviders(<AlertDetailScreen />));
+    expect(await screen.findByText("Lobby Cam (Camera ID AB-F00-LOB-001)")).toBeTruthy();
+    expect(cameraIdText({ camera_code: null, camera_id: A.camera_id })).toBe("internal ID 99999999…");
   });
 
   it("sends Under Control, Additional Guards Required and I'm Responding with client_action_id", async () => {

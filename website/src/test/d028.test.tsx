@@ -41,9 +41,13 @@ function config(over: Partial<AiConfiguration> = {}, keys: Key[] = Object.keys(L
   };
 }
 
+// Assigned cameras (decision D-029): only they can have AI features.
+const PLACE = { level: "BUILDING", building_id: "b1", building_name: "Admin Block", building_kind: "INDOOR", floor_id: null, floor_name: null, area_id: null, area_name: null } as const;
 const camera = (id: string, name: string, ai: Camera["ai_modules"] = [], extra: Partial<Camera> = {}): Camera => ({
-  id, campus_id: "k1", display_name: name, connection_type: "RTSP", stream_url: `rtsp://10.0.0.5/${id}`, environment: null,
-  location: null, created_at: null, updated_at: null, ai_modules: ai, ai_effective_modules: ai, ...extra,
+  id, campus_id: "k1", display_name: name, connection_type: "RTSP", stream_url: `rtsp://10.0.0.5/${id}`, environment: "INDOOR",
+  location: PLACE, created_at: null, updated_at: null, ai_modules: ai, ai_effective_modules: ai,
+  mac_address: `02:00:00:00:00:${id.slice(1).padStart(2, "0")}`, assignment_status: "ASSIGNED", camera_code: `AB-ALL-GEN-00${id.slice(1)}`,
+  ...extra,
 });
 const CAMERAS = [
   camera("c1", "Gate Camera", ["weapon_detection"]),
@@ -54,27 +58,31 @@ const treeRoute = { method: "GET", url: /\/locations$/, body: [] };
 const aiRoute = (body: AiConfiguration) => ({ method: "GET", url: /\/ai-configuration$/, body });
 
 describe("Add / Edit Camera: AI features", () => {
-  it("adds a camera with no AI feature selected by default and says so", async () => {
-    const calls = mockApi([treeRoute, aiRoute(config()), { method: "GET", url: /\/v1\/cameras(\?.*)?$/, body: CAMERAS },
-      { method: "POST", url: /\/cameras$/, status: 201, body: camera("c9", "Yard") }]);
+  it("adds a camera with no AI feature, and offers AI features only once it is assigned (D-029)", async () => {
+    const spare = camera("c9", "Yard", [], { assignment_status: "UNASSIGNED", camera_code: null, location: null, environment: null });
+    const calls = mockApi([treeRoute, aiRoute(config()), { method: "GET", url: /\/v1\/cameras(\?.*)?$/, body: [...CAMERAS, spare] },
+      { method: "POST", url: /\/cameras$/, status: 201, body: spare }, { method: "PUT", url: /\/cameras\/c9$/, body: spare }]);
     renderAs("ADMIN", <CamerasPage />);
     await screen.findByText("Gate Camera");
     await screen.findByRole("region", { name: "Bulk AI assignment" });
-    fireEvent.click(screen.getByRole("button", { name: "Add camera" }));
-    const dialog = screen.getByRole("dialog", { name: "Add camera" });
-    expect(within(dialog).getByText("No AI features are enabled by default. Select the features you want to run on this camera.")).toBeTruthy();
-    const boxes = within(within(dialog).getByTestId("camera-ai-features")).getAllByRole("checkbox") as HTMLInputElement[];
-    expect(boxes.map((b) => b.checked)).toEqual([false, false, false, false, false]);
-    // Face recognition is disabled by the platform: shown with the reason, and cannot be selected.
-    expect(within(dialog).getByText(/Disabled by the platform/)).toBeTruthy();
-    expect(boxes[4].disabled).toBe(true);
-    fireEvent.change(within(dialog).getByLabelText(/^Display name/), { target: { value: "Yard" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Add camera" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add to inventory" }));
+    const dialog = screen.getByRole("dialog", { name: "Add camera to inventory" });
+    expect(within(dialog).queryByTestId("camera-ai-features")).toBeNull();
+    expect(within(dialog).getByText(/no AI feature/)).toBeTruthy();
+    fireEvent.change(within(dialog).getByLabelText(/^MAC address/), { target: { value: "02:00:00:00:00:09" } });
+    fireEvent.change(within(dialog).getByLabelText(/^Stream URL/), { target: { value: "rtsp://10.0.0.5/c9" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add to inventory" }));
     await waitFor(() => expect(sent(calls, "POST", /\/cameras$/)).toHaveLength(1));
-    expect(sent(calls, "POST", /\/cameras$/)[0].body).toEqual({
-      display_name: "Yard", connection_type: "RTSP", stream_url: null, location: null,
-      ai_modules: { ...NONE },
-    });
+    expect(sent(calls, "POST", /\/cameras$/)[0].body).toEqual({ mac_address: "02:00:00:00:00:09", connection_type: "RTSP", stream_url: "rtsp://10.0.0.5/c9" });
+    // The unassigned camera cannot be selected for bulk AI, and its edit dialog offers no AI feature.
+    expect((screen.getByLabelText("Select Yard") as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Edit Yard" }));
+    const edit = screen.getByRole("dialog", { name: "Edit Yard" });
+    expect(within(edit).queryByTestId("camera-ai-features")).toBeNull();
+    expect(within(edit).getByText("AI features can be selected once the camera is assigned to a location.")).toBeTruthy();
+    fireEvent.click(within(edit).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(sent(calls, "PUT", /\/cameras\/c9$/)).toHaveLength(1));
+    expect(sent(calls, "PUT", /\/cameras\/c9$/)[0].body).not.toHaveProperty("ai_modules");
   });
 
   it("pre-fills the camera's features when editing and sends the changes", async () => {

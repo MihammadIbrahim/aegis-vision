@@ -97,7 +97,8 @@ export function StaffMemberPage() {
         }
         actions={
           <>
-            {guard && active && (
+            {/* Guards: Admins and Supervisors. Supervisors: Admins only (Supervisors never see this page for one). */}
+            {active && (guard || admin) && (
               <>
                 <Button variant="secondary" icon={Pencil} onClick={() => setOpen("edit")}>
                   Edit details
@@ -105,9 +106,11 @@ export function StaffMemberPage() {
                 <Button variant="secondary" icon={KeyRound} onClick={() => setOpen("password")}>
                   Set password
                 </Button>
-                <Button variant="secondary" icon={IdCard} onClick={() => setOpen("new-id")}>
-                  New Guard ID
-                </Button>
+                {guard && (
+                  <Button variant="secondary" icon={IdCard} onClick={() => setOpen("new-id")}>
+                    New Guard ID
+                  </Button>
+                )}
               </>
             )}
             {admin && (

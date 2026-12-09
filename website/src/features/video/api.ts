@@ -1,4 +1,5 @@
 import { api, apiBlob } from "../../api/client";
+import type { Alert } from "../alerts/types";
 import type { CameraQuery } from "../cameras";
 import type {
   EvidenceDetails,
@@ -7,6 +8,7 @@ import type {
   EvidenceQuery,
   HealthCheck,
   MonitoredCamera,
+  PromoteResult,
   RetentionUnit,
   StorageOverview,
   Timeline,
@@ -47,4 +49,9 @@ export const evidence = {
   /** Admins only; confirmed with the Admin's own password. */
   remove: (id: string, currentPassword: string) =>
     api<void>(`/evidence/${id}/delete`, { method: "POST", json: { current_password: currentPassword } }),
+  /** D-032: the campus's alerts of the last 24 hours, with their vault state and temporary-snapshot expiry. */
+  staging: (limit = 200) => api<Alert[]>("/evidence/staging", { query: { limit } }),
+  /** D-032 "Save to Permanent Vault": idempotent; returns the existing item when the alert already has one. */
+  promote: (alertId: string, kind: EvidenceKind = "SNAPSHOT") =>
+    api<PromoteResult>("/evidence/promote-alert", { json: { alert_id: alertId, kind } }),
 };

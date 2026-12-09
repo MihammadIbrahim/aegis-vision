@@ -17,6 +17,13 @@ Every `RETENTION_INTERVAL_SECONDS` (300 by default) — decision D-023:
    older than their campus's recording retention, so appearance data never outlives the footage it came from.
 6. **Purge inactive AI chatbot sessions** (decision D-027): `POST /internal/assistant/purge-expired` deletes chat
    sessions (and their messages) not used for longer than the API's `AI_CHAT_RETENTION_DAYS` (30 by default).
+7. **Expire 24-hour alert staging snapshots** (decision D-032). On the first pass, then at most once every
+   `RETENTION_SNAPSHOT_PURGE_INTERVAL_SECONDS` (hourly), the daemon calls `POST /internal/alerts/purge-snapshots`.
+   - The API erases the **live-tier** detection JPEGs (`live/<org>/<campus>/<camera>/snapshots/`) that are past
+     `ALERT_SNAPSHOT_STAGING_HOURS` (24) and have no 30-day review hold. It then marks those alerts
+     `snapshot_expired`.
+   - No alert, audit or evidence row is deleted, and the `evidence/` vault is never touched.
+   - Files that could not be erased are reported as `failed` and retried on the next purge.
 
 ## Run
 
@@ -34,6 +41,7 @@ RETENTION_STORAGE_ROOT=/mnt/cctv_storage python -m src.main          # --once fo
 | `RETENTION_INTERVAL_SECONDS` | 300 | pass interval |
 | `RETENTION_BATCH_SIZE` | 500 | expired segments per request |
 | `RETENTION_SPOOL_MAX_AGE_SECONDS` | 600 | stale CV frames |
+| `RETENTION_SNAPSHOT_PURGE_INTERVAL_SECONDS` | 3600 (60–86400) | how often the alert staging-snapshot purge runs (D-032) |
 
 `RecordingsCleaner.sweep_orphans` (recording files the index no longer knows, e.g. after a crash between writing
 and registering) exists and is tested, but the pass does not call it: the daemon has no copy of the index, and
@@ -41,6 +49,6 @@ it never removes a file without one.
 
 ## Tests
 
-`python -m pytest -q` (4 tests): expiry in minutes, hours and days through a fake of the API's rule, refusal of
-traversal / absolute / evidence paths with the evidence file intact, missing files, the spool and the disk
-measurement.
+`python -m pytest -q` (8 tests): expiry in minutes, hours and days through a fake of the API's rule, refusal of
+traversal / absolute / evidence paths with the evidence file intact, missing files, the spool, the disk
+measurement and the hourly staging-snapshot purge (only when due; failures reported).

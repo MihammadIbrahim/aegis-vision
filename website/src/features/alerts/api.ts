@@ -1,5 +1,5 @@
 import { api } from "../../api/client";
-import type { Alert, AlertEscalation, AlertEvent, AlertMessage, AlertQuery, EscalationBody } from "./types";
+import type { Alert, AlertEscalation, AlertVerdict, AlertEvent, AlertMessage, AlertQuery, EscalationBody } from "./types";
 
 /** One ID per user action: if the same request is sent again, the server applies it only once. */
 function actionId(): string {
@@ -10,10 +10,11 @@ export const alerts = {
   list: (query: AlertQuery) => api<Alert[]>("/alerts", { query: { ...query } }),
   get: (id: string) => api<Alert>(`/alerts/${id}`),
   history: (id: string) => api<AlertEvent[]>(`/alerts/${id}/history`),
-  resolve: (id: string, note: string | null) =>
-    api<Alert>(`/alerts/${id}/resolve`, { json: { note, client_action_id: actionId() } }),
-  dismiss: (id: string, reason: string) =>
-    api<Alert>(`/alerts/${id}/dismiss`, { json: { reason, client_action_id: actionId() } }),
+  /** The verdict (D-032) is sent only when one was chosen. */
+  resolve: (id: string, note: string | null, verdict?: AlertVerdict | null) =>
+    api<Alert>(`/alerts/${id}/resolve`, { json: { note, ...(verdict ? { verdict } : {}), client_action_id: actionId() } }),
+  dismiss: (id: string, reason: string, verdict?: AlertVerdict | null) =>
+    api<Alert>(`/alerts/${id}/dismiss`, { json: { reason, ...(verdict ? { verdict } : {}), client_action_id: actionId() } }),
   escalate: (id: string, body: EscalationBody) =>
     api<{ alert: Alert; added_guards: number }>(`/alerts/${id}/escalate`, {
       json: { ...body, client_action_id: actionId() },

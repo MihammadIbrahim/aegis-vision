@@ -269,7 +269,13 @@ class PersonSearchService:
         cameras = list(dict.fromkeys(scope.camera_ids))
         search_id = uuid4()
         nearest, compared = await self._repo.nearest(
-            vector, since=since, until=until, camera_ids=cameras, exclude=reference_observation, limit=self._max
+            vector,
+            since=since,
+            until=until,
+            camera_ids=cameras,
+            exclude=reference_observation,
+            limit=self._max,
+            model_version=model_version,  # only vectors of the same Re-ID model are comparable
         )
         reference_path = None
         if reference_bytes is not None:
