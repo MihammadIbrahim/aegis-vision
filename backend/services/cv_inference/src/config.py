@@ -28,6 +28,12 @@ Module switches (``--detector auto`` builds the pipeline from them):
                                      CV_REID_LIKELY_THRESHOLD / CV_REID_UNCERTAIN_THRESHOLD override the manifest's calibrated bands,
                                      CV_REID_OBSERVATIONS_PATH: JSONL file for the observations when CV_REID_SINK=file)
     CV_REID_SINK                     file (default) | core_api: send Re-ID observations to POST /internal/reid/observations
+    CV_REID_MATCH_MARGIN             LIKELY_MATCH needs no different-looking rival within this similarity (default 0.05)
+    CV_REID_MIN_TRACK_CROPS          crops a track needs before LIKELY_MATCH (default 3; fewer = at most UNCERTAIN)
+    CV_REID_ID_SWITCH_MIN_COSINE     a crop less similar than this to its track's mean is rejected (default 0.40)
+    CV_REID_EMIT_INTERVAL_SECONDS    an observation per track at most this often, plus band rises and better crops (10)
+    CV_REID_MIN_CROP_WIDTH / _HEIGHT smallest person crop that is re-identified (default 48 x 96 pixels)
+    CV_REID_MIN_SHARPNESS, CV_REID_MIN_LUMA / CV_REID_MAX_LUMA (18 / 245), CV_REID_MAX_COVERED (occlusion, 0.45)
     CV_ENABLE_FACE_RECOGNITION       Known / Unknown recognition of campus members (D-030; needs human tracking and
                                      CV_SERVICE_TOKEN): CV_FACE_MANIFEST (embedding model), CV_FACE_DETECTOR_MANIFEST
                                      (YuNet face detector), CV_FACE_MATCH_THRESHOLD (overrides the manifest's "match"),
@@ -121,6 +127,17 @@ class PipelineSettings(BaseSettings):
     reid_uncertain_threshold: float | None = Field(default=None, ge=-1, le=1)
     reid_observations_path: Path | None = None
     reid_use_faiss: bool = True
+    # Decision D-031 hardening: false-match guards and CCTV crop quality (see src/reid/reid_extractor.py)
+    reid_match_margin: float = Field(default=0.05, ge=0, le=1)  # LIKELY needs no different-looking rival this close
+    reid_min_track_crops: int = Field(default=3, ge=1, le=100)  # crops a track needs before a LIKELY_MATCH
+    reid_id_switch_min_cosine: float = Field(default=0.40, ge=-1, le=1)  # crops less similar to the track are rejected
+    reid_emit_interval_seconds: float = Field(default=10.0, ge=0, le=3600)  # 0 = record every embedding
+    reid_min_crop_width: int = Field(default=48, ge=8, le=1024)
+    reid_min_crop_height: int = Field(default=96, ge=16, le=2048)
+    reid_min_sharpness: float = Field(default=20.0, ge=0)
+    reid_min_luma: float = Field(default=18.0, ge=0, le=255)
+    reid_max_luma: float = Field(default=245.0, ge=0, le=255)
+    reid_max_covered: float = Field(default=0.45, ge=0, le=1)
     # Decision D-024: the camera's AI configuration and Person Search intake in the Core API.
     service_token: SecretStr = SecretStr("")  # CV_SERVICE_TOKEN = the Core API's INTERNAL_SERVICE_TOKEN
     ai_config_poll_seconds: float = Field(default=30.0, ge=1, le=3600)
@@ -150,7 +167,20 @@ class PipelineSettings(BaseSettings):
             raise ValueError("CV_ENABLE_REID needs CV_ENABLE_HUMAN_TRACKING: Re-ID embeds tracked persons.")
         if self.reid_likely_threshold is not None and self.reid_uncertain_threshold is not None and self.reid_uncertain_threshold > self.reid_likely_threshold:
             raise ValueError("CV_REID_UNCERTAIN_THRESHOLD must not exceed CV_REID_LIKELY_THRESHOLD.")
+        if self.reid_min_luma >= self.reid_max_luma:
+            raise ValueError("CV_REID_MIN_LUMA must be below CV_REID_MAX_LUMA.")
         return self
+
+    def reid_quality_filter_kwargs(self) -> dict[str, Any]:
+        """``CropQualityFilter`` arguments from the CV_REID_* crop settings."""
+        return {
+            "min_width": self.reid_min_crop_width,
+            "min_height": self.reid_min_crop_height,
+            "min_sharpness": self.reid_min_sharpness,
+            "min_luma": self.reid_min_luma,
+            "max_luma": self.reid_max_luma,
+            "max_covered": self.reid_max_covered,
+        }
 
     @model_validator(mode="after")
     def _recognition_needs_tracking(self) -> PipelineSettings:

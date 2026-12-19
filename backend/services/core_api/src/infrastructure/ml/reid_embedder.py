@@ -6,10 +6,12 @@ workers recorded. The model comes from ``ml_training`` (GPU training, not part o
 built artefacts); until ``REID_MODEL_MANIFEST`` points to one, photo search answers 503
 ``REID_MODEL_UNAVAILABLE`` and search by an observation still works.
 
-Pre-processing matches training and the workers (decision D-031): the input size comes from the manifest's input
-shape (``[batch, 3, height, width]``); the photo is resized with area averaging (Pillow ``BOX``) when it shrinks and
-bilinear when it grows (OpenCV ``INTER_AREA`` / ``INTER_LINEAR`` there); a manifest with ``embedding_tta:
-hflip_mean`` averages the mirror image inside the graph. ``version`` (``<name>-<version>``) is what the workers
+Pre-processing matches training and the workers (decision D-031, ``preprocess_photo``): the photo is decoded with its
+EXIF orientation applied (a phone photo taken upright stays upright), stretched to the manifest's input shape
+(``[batch, 3, height, width]``) with OpenCV area averaging when it shrinks and bilinear when it grows (the workers'
+``resize_interpolation``; Pillow ``BOX`` / ``BILINEAR`` only when OpenCV is not installed), put in the manifest's
+``color_order`` and normalised with its scale, mean and std. A manifest whose export parity check failed is refused.
+A manifest with ``embedding_tta: hflip_mean`` averages the mirror image inside the graph. ``version`` (``<name>-<version>``) is what the workers
 record with each observation, so searches compare only vectors of the same model. ``bands`` are the manifest's
 calibrated ``likely_match`` / ``uncertain``.
 """
@@ -25,6 +27,11 @@ from typing import Any
 
 DIMENSION = 512
 
+try:  # the workers' resize (decision D-031); Pillow is the fallback when OpenCV is not installed
+    import cv2 as _cv2
+except ImportError:  # pragma: no cover - depends on the installation
+    _cv2 = None
+
 
 class ReIdModelUnavailable(Exception):
     """No usable Re-ID model is configured on this server."""
@@ -34,6 +41,43 @@ class ReIdModelUnavailable(Exception):
 class Thresholds:
     likely: float
     uncertain: float
+
+
+def preprocess_photo(
+    image_bytes: bytes,
+    size: tuple[int, int],
+    *,
+    scale: float = 1 / 255,
+    mean: Any = (0.485, 0.456, 0.406),
+    std: Any = (0.229, 0.224, 0.225),
+    color_order: str = "RGB",
+    use_cv2: bool = True,
+) -> Any:
+    """Photo bytes to the model's ``(1, 3, height, width)`` float32 tensor; ``size`` is ``(width, height)``.
+
+    Same steps as ``services/cv_inference`` ``PersonReIdOnnxEmbedder.preprocess`` (decision D-031): the whole photo is
+    stretched to the input size (no letterbox, no crop), area averaging when it shrinks, bilinear when it grows."""
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            rgb = ImageOps.exif_transpose(image).convert("RGB")
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise ValueError("The photo cannot be read as an image.") from error
+    width, height = size
+    shrinking = width * height < rgb.size[0] * rgb.size[1]
+    if rgb.size == (width, height):
+        array = np.asarray(rgb, dtype=np.uint8)
+    elif use_cv2 and _cv2 is not None:
+        interpolation = _cv2.INTER_AREA if shrinking else _cv2.INTER_LINEAR
+        array = _cv2.resize(np.asarray(rgb, dtype=np.uint8), (width, height), interpolation=interpolation)
+    else:
+        array = np.asarray(rgb.resize((width, height), Image.Resampling.BOX if shrinking else Image.Resampling.BILINEAR))
+    if str(color_order).upper() == "BGR":
+        array = array[:, :, ::-1]
+    normalised = (array.astype(np.float32) * float(scale) - np.asarray(mean, np.float32)) / np.asarray(std, np.float32)
+    return np.ascontiguousarray(normalised.transpose(2, 0, 1)[None])
 
 
 class OnnxReIdEmbedder:
@@ -50,6 +94,8 @@ class OnnxReIdEmbedder:
             raise ReIdModelUnavailable("The Re-ID model manifest cannot be read.") from error
         if manifest.get("task") != "person_reid":
             raise ReIdModelUnavailable("The manifest does not describe a Re-ID model.")
+        if (manifest.get("export") or {}).get("parity_passed") is False:
+            raise ReIdModelUnavailable("The Re-ID model failed its export parity check; it is not used.")
         model = path.parent / str(manifest.get("file", ""))
         try:
             data = model.read_bytes()
@@ -69,6 +115,9 @@ class OnnxReIdEmbedder:
         self._mean = np.asarray(spec.get("mean", [0.485, 0.456, 0.406]), np.float32)
         self._std = np.asarray(spec.get("std", [0.229, 0.224, 0.225]), np.float32)
         self._scale = float(spec.get("scale", 1 / 255))
+        self._color_order = str(spec.get("color_order", "RGB")).upper()
+        if self._color_order not in ("RGB", "BGR"):
+            raise ReIdModelUnavailable("The Re-ID manifest's colour order must be RGB or BGR.")
         self.version = f"{manifest.get('name', 'reid')}-{manifest.get('version', '?')}"
         thresholds = manifest.get("thresholds", {})
         self.thresholds = Thresholds(
@@ -78,16 +127,10 @@ class OnnxReIdEmbedder:
             raise ReIdModelUnavailable(f"The Re-ID model must give {DIMENSION} numbers.")
 
     def embed(self, image_bytes: bytes) -> list[float]:
-        from PIL import Image
-
         np = self._np
-        with Image.open(io.BytesIO(image_bytes)) as image:
-            rgb = image.convert("RGB")
-            if rgb.size != self._size:
-                shrinking = self._size[0] * self._size[1] < rgb.size[0] * rgb.size[1]
-                rgb = rgb.resize(self._size, Image.Resampling.BOX if shrinking else Image.Resampling.BILINEAR)
-            array = (np.asarray(rgb, dtype=np.float32) * self._scale - self._mean) / self._std
-        tensor = np.ascontiguousarray(array.transpose(2, 0, 1)[None])
+        tensor = preprocess_photo(
+            image_bytes, self._size, scale=self._scale, mean=self._mean, std=self._std, color_order=self._color_order
+        )
         vector = np.asarray(self._session.run(None, {self._input: tensor})[0], dtype=np.float32).reshape(-1)
         if vector.shape[0] != DIMENSION or not np.isfinite(vector).all():
             raise ReIdModelUnavailable("The Re-ID model returned an unexpected result.")

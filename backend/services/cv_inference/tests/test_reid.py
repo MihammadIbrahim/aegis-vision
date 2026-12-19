@@ -97,7 +97,10 @@ def test_matcher_bands_and_observer_rules(tmp_path: Path) -> None:
         ReIdMatcher(gallery, likely_threshold=0.5, uncertain_threshold=0.6)
     campus, cam_a, cam_b = uuid4(), uuid4(), uuid4()
     sink = JsonlObservationSink(tmp_path / "reid" / "obs.jsonl")
-    observer = ReIdTrackObserver(embedder, matcher, campus_id=campus, sink=sink, every_n_frames=5, quality=CropQualityFilter(min_sharpness=5.0))
+    # 40 x 90 test boxes (below the 48 x 96 CCTV default) and one crop per track (below min_track_crops=3): this test
+    # checks the band rules, so it opts out of the size floor and the track-maturity cap (tested in test_reid_hardening)
+    observer = ReIdTrackObserver(embedder, matcher, campus_id=campus, sink=sink, every_n_frames=5,
+                                 quality=CropQualityFilter(min_width=32, min_height=64, min_sharpness=5.0), min_track_crops=1)  # fmt: skip
 
     red_a, track_a = scene((200, 30, 30), camera=cam_a)
     observer.observe(red_a, [track_a])  # first sighting: nothing in the gallery yet
