@@ -1,0 +1,306 @@
+{
+  "manifest_version": 1,
+  "name": "reid-r50ibn",
+  "version": "1.0.0",
+  "task": "person_reid",
+  "architecture": "resnet50_ibn_a + BNNeck (512-D)",
+  "framework": "torch 2.14.1+cu130, torchvision 0.29.1+cu130, onnx 1.23.2",
+  "file": "reid-r50ibn.onnx",
+  "sha256": "338c97780eb34c96b46b2ae099d0795df33dd335902c959d40f54bb369f13490",
+  "size_bytes": 98282831,
+  "input": {
+    "name": "images",
+    "shape": [
+      "batch",
+      3,
+      256,
+      128
+    ],
+    "layout": "NCHW",
+    "dtype": "float32",
+    "color_order": "RGB",
+    "scale": 0.00392156862745098,
+    "mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "letterbox_pad_value": null,
+    "clip_len": null,
+    "target_fps": null,
+    "resize_short": null,
+    "crop": null,
+    "resize_mode": "short_side_center_crop"
+  },
+  "output": {
+    "name": "embeddings",
+    "shape": [
+      "batch",
+      512
+    ],
+    "format": "l2-normalized-embedding",
+    "box_format": null
+  },
+  "class_labels": [],
+  "thresholds": {
+    "likely_match": 0.566,
+    "uncertain": 0.3993
+  },
+  "dataset": {
+    "root": null,
+    "layout": null,
+    "summary": {
+      "train_images": 105612,
+      "train_identities": 14586,
+      "val_query": 1256,
+      "val_gallery": 6406,
+      "val_identities": 319,
+      "validation_sources": [
+        "msmt17",
+        "cuhk03_detected",
+        "cuhk03_labeled",
+        "market1501"
+      ],
+      "sources": {
+        "msmt17": {
+          "train_images": 44404,
+          "train_identities": 1453,
+          "train_cameras": 15,
+          "synthetic": false,
+          "namespace": "msmt17",
+          "in_validation": true,
+          "missing": {
+            "list_train.txt": 30248,
+            "list_val.txt": 2373,
+            "list_query.txt": 703,
+            "list_gallery.txt": 4799,
+            "duplicate_groups": 365,
+            "cross_identity_groups": 265,
+            "dropped_cross_identity": 534,
+            "dropped_same_identity": 100
+          },
+          "excluded_test_identities": 0,
+          "test": {
+            "query": 5376,
+            "gallery": 37904,
+            "identities": 1417,
+            "cameras": 15
+          }
+        },
+        "cuhk03_detected": {
+          "train_images": 7365,
+          "train_identities": 767,
+          "train_cameras": 10,
+          "synthetic": false,
+          "namespace": "cuhk03",
+          "in_validation": true,
+          "missing": {},
+          "excluded_test_identities": 0,
+          "test": {
+            "query": 1400,
+            "gallery": 5332,
+            "identities": 700,
+            "cameras": 10
+          }
+        },
+        "cuhk03_labeled": {
+          "train_images": 7358,
+          "train_identities": 766,
+          "train_cameras": 10,
+          "synthetic": false,
+          "namespace": "cuhk03",
+          "in_validation": true,
+          "missing": {},
+          "excluded_test_identities": 1
+        },
+        "market1501": {
+          "train_images": 12989,
+          "train_identities": 751,
+          "train_cameras": 6,
+          "synthetic": false,
+          "namespace": "market1501",
+          "in_validation": true,
+          "missing": {},
+          "excluded_test_identities": 0
+        },
+        "market1501_bgmod": {
+          "train_images": 7323,
+          "train_identities": 379,
+          "train_cameras": 6,
+          "synthetic": true,
+          "namespace": "market1501",
+          "in_validation": false,
+          "missing": {},
+          "excluded_test_identities": 0
+        },
+        "cuhksysu": {
+          "train_images": 34574,
+          "train_identities": 11934,
+          "train_cameras": 18138,
+          "synthetic": false,
+          "namespace": "cuhksysu",
+          "in_validation": false,
+          "missing": {},
+          "excluded_test_identities": 0
+        }
+      },
+      "test_sets": {
+        "msmt17": {
+          "query": 5376,
+          "gallery": 37904,
+          "identities": 1417
+        },
+        "cuhk03_detected": {
+          "query": 1400,
+          "gallery": 5332,
+          "identities": 700
+        }
+      },
+      "content_leakage": {
+        "train_files": 111873,
+        "test_files": 50012,
+        "shared": 0
+      }
+    },
+    "notes": "multi-dataset: MSMT17, CUHK03 (detected+labeled), Market-1501 (+BgMod), CUHK-SYSU; tests MSMT17 + CUHK03-detected"
+  },
+  "training": {
+    "commit": "3ebd8ab",
+    "finished_at": "2026-12-17T18:10:03+00:00",
+    "run_dir": "experiments/runs/reid_r50ibn_multi",
+    "config": "configs/reid_r50ibn_multi.yaml",
+    "best_epoch": 39,
+    "compute": "cuda (NVIDIA GeForce RTX 5080), bf16 autocast",
+    "checkpoint": "/home/ai_cctv/aegis-vision/backend/ml_training/experiments/runs/reid_r50ibn_multi/best.pt"
+  },
+  "metrics": {
+    "rank1": 0.7288,
+    "rank5": 0.8408,
+    "rank10": 0.8799,
+    "mAP": 0.4616,
+    "queries_evaluated": 5372,
+    "queries_skipped": 4,
+    "query_images": 5376,
+    "gallery_images": 37904,
+    "calibration": {
+      "likely_threshold": 0.6444,
+      "uncertain_threshold": 0.4987,
+      "likely_precision": 0.95,
+      "uncertain_precision": 0.5,
+      "positive_pairs": 156089,
+      "negative_pairs": 183808504,
+      "positive_similarity_mean": 0.4351,
+      "negative_similarity_mean": 0.0448
+    },
+    "latency_ms_per_crop_mean": 0.612,
+    "latency_ms_per_crop_p95": 0.552,
+    "bands_applied": {
+      "likely_match": {
+        "threshold": 0.566,
+        "pairs": 42128,
+        "precision": 0.784
+      },
+      "uncertain": {
+        "threshold": 0.3993,
+        "pairs": 570915,
+        "precision": 0.1055
+      },
+      "recall_of_true_matches_as_likely": 0.2116
+    },
+    "bands": {
+      "likely_match": 0.566,
+      "uncertain": 0.3993
+    },
+    "primary_test_set": "msmt17",
+    "test_sets": {
+      "msmt17": {
+        "rank1": 0.7288,
+        "rank5": 0.8408,
+        "rank10": 0.8799,
+        "mAP": 0.4616,
+        "queries_evaluated": 5372,
+        "queries_skipped": 4,
+        "query_images": 5376,
+        "gallery_images": 37904,
+        "calibration": {
+          "likely_threshold": 0.6444,
+          "uncertain_threshold": 0.4987,
+          "likely_precision": 0.95,
+          "uncertain_precision": 0.5,
+          "positive_pairs": 156089,
+          "negative_pairs": 183808504,
+          "positive_similarity_mean": 0.4351,
+          "negative_similarity_mean": 0.0448
+        },
+        "latency_ms_per_crop_mean": 0.612,
+        "latency_ms_per_crop_p95": 0.552,
+        "bands_applied": {
+          "likely_match": {
+            "threshold": 0.566,
+            "pairs": 42128,
+            "precision": 0.784
+          },
+          "uncertain": {
+            "threshold": 0.3993,
+            "pairs": 570915,
+            "precision": 0.1055
+          },
+          "recall_of_true_matches_as_likely": 0.2116
+        }
+      },
+      "cuhk03_detected": {
+        "rank1": 0.3717,
+        "rank5": 0.5554,
+        "rank10": 0.6656,
+        "mAP": 0.5192,
+        "queries_evaluated": 1400,
+        "queries_skipped": 0,
+        "query_images": 1400,
+        "gallery_images": 5332,
+        "calibration": {
+          "likely_threshold": 0.8131,
+          "uncertain_threshold": 0.5579,
+          "likely_precision": 1.0,
+          "uncertain_precision": 0.5,
+          "positive_pairs": 5332,
+          "negative_pairs": 5765211,
+          "positive_similarity_mean": 0.5536,
+          "negative_similarity_mean": 0.0811
+        },
+        "latency_ms_per_crop_mean": 0.723,
+        "latency_ms_per_crop_p95": 0.556,
+        "bands_applied": {
+          "likely_match": {
+            "threshold": 0.566,
+            "pairs": 4994,
+            "precision": 0.5354
+          },
+          "uncertain": {
+            "threshold": 0.3993,
+            "pairs": 75285,
+            "precision": 0.0281
+          },
+          "recall_of_true_matches_as_likely": 0.5015
+        }
+      }
+    }
+  },
+  "export": {
+    "opset": 17,
+    "dynamic_batch": true,
+    "simplified": true,
+    "parity_max_abs_diff": 2.60770320892334e-7,
+    "parity_tolerance": 0.0001,
+    "parity_passed": true,
+    "exported_at": "2026-12-18T08:13:52+00:00",
+    "exporter": "export.export_to_onnx (torch.onnx + onnxsim)"
+  },
+  "license": "OSNet: architecture from Zhou et al. 2019 (MIT in torchreid), trained here; ResNet50-IBN: torchvision ImageNet weights (BSD-3-Clause). Dataset licences: see datasets/README.md",
+  "notes": "resnet50_ibn_a 512-D, flip TTA baked in (hflip_mean); bands calibrated on val (0.95 / 0.5 precision); recalibrate on campus data",
+  "embedding_tta": "hflip_mean"
+}
