@@ -27,6 +27,8 @@ pillow==13.0.0
 # Person Search by photo: the Re-ID ONNX model (CPU)
 numpy==2.4.6
 onnxruntime==1.31.0
+# the photo resize the vision workers and training use (decision D-031); Pillow is the fallback
+opencv-python-headless==5.0.0.93
 # Report exports (CSV built-in; PDF / Excel)
 reportlab==5.1.0
 openpyxl==3.1.5

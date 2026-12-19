@@ -95,16 +95,29 @@ class _Index:
 class CampusGallery:
     """Embeddings of recently seen people, scoped per campus and limited to a time window."""
 
-    def __init__(self, dimension: int, *, window_seconds: float = 600.0, max_entries_per_campus: int = 20_000, use_faiss: bool = True) -> None:
-        if dimension < 1 or window_seconds <= 0 or max_entries_per_campus < 1:
-            raise ValueError("dimension >= 1, window_seconds > 0, max_entries_per_campus >= 1")
+    def __init__(
+        self,
+        dimension: int,
+        *,
+        window_seconds: float = 600.0,
+        max_entries_per_campus: int = 20_000,
+        use_faiss: bool = True,
+        expire_interval_seconds: float = 1.0,
+    ) -> None:
+        if dimension < 1 or window_seconds <= 0 or max_entries_per_campus < 1 or expire_interval_seconds < 0:
+            raise ValueError("dimension >= 1, window_seconds > 0, max_entries_per_campus >= 1, expire_interval_seconds >= 0")
         self.dimension = dimension
         self.window_seconds = window_seconds
         self.max_entries = max_entries_per_campus
+        # upsert() sweeps stale entries at most this often per campus (or at once when the campus is over capacity);
+        # search() filters by the window itself, so a not-yet-swept entry is never returned.
+        self.expire_interval_seconds = expire_interval_seconds
+        self.expire_runs = 0
         self._use_faiss = use_faiss
         self._indexes: dict[UUID, _Index] = {}
         self._entries: dict[int, GalleryEntry] = {}
         self._by_track: dict[tuple[UUID, UUID, int], int] = {}
+        self._last_expire: dict[UUID, datetime] = {}
         self._next_id = 1
 
     @property
@@ -137,7 +150,9 @@ class CampusGallery:
         index.add(entry.entry_id, vector)
         self._entries[entry.entry_id] = entry
         self._by_track[key] = entry.entry_id
-        self.expire(campus_id, seen_at)
+        last = self._last_expire.get(campus_id)
+        if last is None or abs((seen_at - last).total_seconds()) >= self.expire_interval_seconds or index.size > self.max_entries:
+            self.expire(campus_id, seen_at)
         return entry
 
     def expire(self, campus_id: UUID, now: datetime) -> int:
@@ -145,10 +160,13 @@ class CampusGallery:
         index = self._indexes.get(campus_id)
         if index is None:
             return 0
+        self.expire_runs += 1
+        self._last_expire[campus_id] = now
         mine = [e for e in self._entries.values() if e.campus_id == campus_id]
         stale = [e for e in mine if (now - e.seen_at).total_seconds() > self.window_seconds]
-        fresh = sorted((e for e in mine if e not in stale), key=lambda e: e.seen_at)
-        if len(fresh) > self.max_entries:
+        if len(mine) - len(stale) > self.max_entries:  # sort only when over capacity
+            stale_ids = {e.entry_id for e in stale}
+            fresh = sorted((e for e in mine if e.entry_id not in stale_ids), key=lambda e: e.seen_at)
             stale += fresh[: len(fresh) - self.max_entries]
         if stale:
             index.remove([e.entry_id for e in stale])

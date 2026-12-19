@@ -54,6 +54,7 @@ from src.model_loader import ModelLoadError
 from src.pipeline import Pipeline, TrackObserver
 from src.reid.embedding_store import CampusGallery
 from src.reid.reid_extractor import (
+    CropQualityFilter,
     JsonlObservationSink,
     MemoryObservationSink,
     PersonReIdOnnxEmbedder,
@@ -188,6 +189,7 @@ def build_reid_observer(
         uncertain_threshold=settings.reid_uncertain_threshold if settings.reid_uncertain_threshold is not None else embedder.uncertain_threshold,
         window_seconds=settings.reid_window_seconds,
         top_k=settings.reid_top_k,
+        margin=settings.reid_match_margin,
     )
     sink: ReIdObservationSink
     if settings.reid_sink == "core_api" and watcher is not None:
@@ -203,6 +205,10 @@ def build_reid_observer(
         sink=sink,
         every_n_frames=settings.reid_every_n_frames,
         allowed=(lambda: watcher.allows("person_reid")) if watcher is not None else None,
+        quality=CropQualityFilter(**settings.reid_quality_filter_kwargs()),
+        min_track_crops=settings.reid_min_track_crops,
+        id_switch_min_cosine=settings.reid_id_switch_min_cosine,
+        emit_interval_seconds=settings.reid_emit_interval_seconds,
     )
 
 

@@ -27,8 +27,10 @@ from src.domain.entities.person_search import (
     Observation,
     PersonSearch,
     Review,
-    band_for,
+    best_per_track,
     check_review,
+    margin_bands,
+    rivals_to_check,
 )
 from src.domain.entities.user import User
 from src.domain.exceptions.domain_errors import (
@@ -46,6 +48,10 @@ from src.infrastructure.ml.reid_embedder import DIMENSION, ReIdModelUnavailable
 
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
 MAX_CROP_BYTES = 512 * 1024
+# Nearest observations read per search before keeping one per (camera, track) (decision D-031 hardening): a track
+# records many observations, so ``max_results`` rows would often be a handful of people.
+FETCH_PER_RESULT = 10
+MAX_FETCH = 2000
 MAX_PERIOD = timedelta(days=31)
 DEFAULT_PERIOD = timedelta(hours=24)
 _FOLDER = "person-search"
@@ -127,6 +133,7 @@ class PersonSearchService:
         likely: float,
         uncertain: float,
         max_results: int,
+        margin: float = 0.05,
         embedder: Callable[[], IPhotoEmbedder] | None = None,
         incidents: IIncidentLinks | None = None,
         evidence: IEvidenceFromCrop | None = None,
@@ -139,6 +146,8 @@ class PersonSearchService:
         self._likely = likely
         self._uncertain = uncertain
         self._max = max_results
+        self._margin = margin
+        self._fetch = max(max_results, min(max_results * FETCH_PER_RESULT, MAX_FETCH))
         self._embedder = embedder
         self._incidents = incidents
         self._evidence = evidence
@@ -268,15 +277,22 @@ class PersonSearchService:
         since, until = _period(scope, self._clock())
         cameras = list(dict.fromkeys(scope.camera_ids))
         search_id = uuid4()
-        nearest, compared = await self._repo.nearest(
+        fetched, compared = await self._repo.nearest(
             vector,
             since=since,
             until=until,
             camera_ids=cameras,
             exclude=reference_observation,
-            limit=self._max,
+            limit=self._fetch,
             model_version=model_version,  # only vectors of the same Re-ID model are comparable
         )
+        # one result per (camera, track), then the margin rule over those (decision D-031 hardening)
+        nearest = best_per_track(fetched)
+        similarities = [float(similarity) for _, _, similarity in nearest]
+        check = rivals_to_check(similarities, self._likely, self._margin)
+        known = await self._repo.vectors([nearest[i][0].id for i in check]) if check else {}
+        vectors = [known.get(observation.id) for observation, _, _ in nearest]
+        bands = margin_bands(similarities, vectors, self._likely, self._uncertain, self._margin)
         reference_path = None
         if reference_bytes is not None:
             reference_path = f"{_FOLDER}/{search_id}/reference.jpg"
@@ -297,10 +313,11 @@ class PersonSearchService:
             note=(scope.note or "").strip()[:1000] or None,
         )
         rank = 0
-        for observation, crop, similarity in nearest:
-            band = band_for(similarity, self._likely, self._uncertain)
+        for (observation, crop, similarity), band in zip(nearest, bands, strict=True):
             if band is None:
                 continue
+            if rank >= self._max:
+                break
             rank += 1
             copied = None
             if crop:
@@ -332,6 +349,8 @@ class PersonSearchService:
         try:
             embedder = self._embedder()
             vector = embedder.embed(data)
+        except ValueError:
+            raise ValidationFailed("The file is not a readable photo.", code="INVALID_PHOTO") from None
         except ReIdModelUnavailable as error:
             raise ServiceUnavailable(
                 f"Photo search needs the trained Re-ID model on this server: {error}", code="REID_MODEL_UNAVAILABLE"

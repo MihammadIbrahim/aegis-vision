@@ -129,7 +129,7 @@ def test_weapon_fight_and_reid_run_together_and_deliver_to_the_intake(camera_id:
     gallery = CampusGallery(embedder.dimension, window_seconds=600)
     observations = MemoryObservationSink()
     campus = uuid4()
-    reid = ReIdTrackObserver(embedder, ReIdMatcher(gallery, likely_threshold=0.9, uncertain_threshold=0.6), campus_id=campus, sink=observations, every_n_frames=4, quality=CropQualityFilter(min_sharpness=1.0))
+    reid = ReIdTrackObserver(embedder, ReIdMatcher(gallery, likely_threshold=0.9, uncertain_threshold=0.6), campus_id=campus, sink=observations, every_n_frames=4, quality=CropQualityFilter(min_width=32, min_height=64, min_sharpness=1.0))  # 40 x 90 test person
 
     class Source:
         def frames(self):
