@@ -62,6 +62,7 @@ services/cv_inference/weights/*
 *.onnx
 # Tiny generated test graphs only (not models): services/cv_inference/tests/fixtures/make_*.py
 !services/cv_inference/tests/fixtures/*.onnx
+!services/cv_inference/scripts/cuda_conv_probe.onnx
 *.engine
 *.safetensors
 *.bin
