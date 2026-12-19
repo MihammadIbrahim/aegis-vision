@@ -21,7 +21,7 @@ from torch.utils.data import DataLoader
 
 from data_utils.common import load_checkpoint
 from data_utils.reid_datasets import ReidDataset, ReidItem, eval_transform, parse_reid_dataset
-from evaluation.metrics_reid import calibrate_bands, cosine_distance, evaluate_rank, pair_similarities
+from evaluation.metrics_reid import evaluate_rank_and_bands, use_cuhk03_single_shot
 from models.reid_models import ReidModel, ReidModelSpec
 
 Embedder = Callable[[torch.Tensor], np.ndarray]  # images (B,3,H,W) → L2-normalised (B, D)
@@ -87,10 +87,12 @@ def evaluate_split(
     """Rank metrics, mAP, calibration (or the precision of given ``bands``) and latency."""
     q_feats, q_pids, q_cams, q_lat = extract(embedder, query, height=height, width=width, batch_size=batch_size, workers=workers)
     g_feats, g_pids, g_cams, g_lat = extract(embedder, gallery, height=height, width=width, batch_size=batch_size, workers=workers)
-    distmat = cosine_distance(q_feats, g_feats)
-    report = evaluate_rank(distmat, q_pids, g_pids, q_cams, g_cams, cuhk03_protocol=cuhk03_protocol)
-    sims, is_match = pair_similarities(q_feats, g_feats, q_pids, g_pids, q_cams, g_cams)
-    calibration = calibrate_bands(sims, is_match, likely_precision=likely_precision, uncertain_precision=uncertain_precision)
+    # Chunked ranking + histogram calibration: the full query x gallery matrices of MSMT17 (5,376 x 37,904) need
+    # ~10 GB of host RAM; this needs ~0.3 GB (evaluation.metrics_reid.evaluate_rank_and_bands).
+    report, calibration, bands_applied = evaluate_rank_and_bands(
+        q_feats, g_feats, q_pids, g_pids, q_cams, g_cams, cuhk03_protocol=cuhk03_protocol,
+        likely_precision=likely_precision, uncertain_precision=uncertain_precision, bands=bands,
+    )
     out: dict[str, Any] = {
         **report.as_dict(),
         "query_images": len(query),
@@ -99,15 +101,8 @@ def evaluate_split(
         "latency_ms_per_crop_mean": round(float(np.mean(q_lat + g_lat)), 3),
         "latency_ms_per_crop_p95": round(float(np.percentile(q_lat + g_lat, 95)), 3),
     }
-    if bands:
-        likely, uncertain = float(bands["likely_match"]), float(bands["uncertain"])
-        above_likely = sims >= likely
-        between = (sims >= uncertain) & ~above_likely
-        out["bands_applied"] = {
-            "likely_match": {"threshold": likely, "pairs": int(above_likely.sum()), "precision": round(float(is_match[above_likely].mean()), 4) if above_likely.any() else None},
-            "uncertain": {"threshold": uncertain, "pairs": int(between.sum()), "precision": round(float(is_match[between].mean()), 4) if between.any() else None},
-            "recall_of_true_matches_as_likely": round(float((above_likely & is_match).sum() / max(1, is_match.sum())), 4),
-        }
+    if bands_applied is not None:
+        out["bands_applied"] = bands_applied
     return out
 
 
@@ -140,7 +135,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--no-flip-tta", action="store_true")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--cuhk03-single-shot", action="store_true", help="CUHK03 only: legacy single-gallery-shot CMC instead of the standard multi-shot protocol")
     args = parser.parse_args(argv)
+    single_shot = use_cuhk03_single_shot(args.layout, args.cuhk03_single_shot)
     splits = parse_reid_dataset(args.data, args.layout)
     bands = None
     if args.manifest:
@@ -151,8 +148,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         model, config = load_reid_checkpoint(args.checkpoint, device)
         height, width = model.spec.height, model.spec.width
         embedder = torch_embedder(model, device, flip_tta=not args.no_flip_tta, amp_dtype=torch.float16 if device.type == "cuda" else None)
-    report = evaluate_split(embedder, splits.query, splits.gallery, height=height, width=width, batch_size=args.batch_size, workers=args.workers, cuhk03_protocol=args.layout == "cuhk03", bands=bands)
-    report.update({"data": str(args.data), "layout": args.layout, "splits": splits.summary()})
+    report = evaluate_split(embedder, splits.query, splits.gallery, height=height, width=width, batch_size=args.batch_size, workers=args.workers, cuhk03_protocol=single_shot, bands=bands)
+    report.update({"data": str(args.data), "layout": args.layout, "protocol": "single_gallery_shot" if single_shot else "multi_shot", "splits": splits.summary()})
     text = json.dumps(report, indent=2)
     print(text)
     if args.out:

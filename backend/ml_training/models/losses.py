@@ -90,10 +90,15 @@ class ReidCriterion(nn.Module):
         triplet_margin: float | None = 0.3,
         triplet_weight: float = 1.0,
         center_weight: float = 0.0005,
+        triplet_normalize: bool = False,
     ) -> None:
+        """``triplet_normalize``: the triplet loss compares L2-normalised features. Without it, batch-hard mining at
+        initialisation (hardest positive farther than hardest negative) is minimised by shrinking every feature to
+        zero (loss -> margin), which a 14.6k-class CE cannot hold off: the collapse of reid_r50ibn_multi 2026-12-17.
+        ``triplet_weight`` may be changed between steps (the training script ramps it up)."""
         super().__init__()
         self.ce = CrossEntropyLabelSmooth(num_classes, label_smoothing)
-        self.triplet = BatchHardTripletLoss(triplet_margin)
+        self.triplet = BatchHardTripletLoss(triplet_margin, normalize_features=triplet_normalize)
         self.center = CenterLoss(num_classes, feature_dim) if center_weight > 0 else None
         self.triplet_weight = triplet_weight
         self.center_weight = center_weight
