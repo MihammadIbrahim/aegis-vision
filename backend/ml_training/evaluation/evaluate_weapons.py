@@ -10,6 +10,16 @@ Reports per class: precision, recall, F1 (at the threshold), AP@0.50, AP@0.50:0.
 of negative images and the false-positive rate per 1,000 negative frames; and inference latency
 (ms/frame, mean and p95, measured). ``--threshold auto`` picks the threshold with the best F1 on the
 split being evaluated: use that on **val** only, then pass the value explicitly for **test**.
+
+``--max-fp-per-1000 20`` makes ``auto`` maximise F1 **under a false-alarm ceiling**: at most 20 alarm frames per 1,000
+frames without any weapon (phones, wallets, empty scenes), counting every class together
+(``metrics_detection.calibrate_thresholds``). With a fixed threshold it only reports whether the ceiling holds.
+
+Validate the thresholds on the exported graph before deploying (the runtime runs ONNX, not ultralytics):
+
+    python -m evaluation.evaluate_weapons --weights export/weapon_yolo11m/weapon_yolo11m.manifest.json \
+        --data datasets/weapons_yolo/data.yaml --split val --threshold auto --max-fp-per-1000 20 \
+        --providers CUDAExecutionProvider,CPUExecutionProvider
 """
 
 from __future__ import annotations
@@ -27,7 +37,7 @@ import numpy as np
 import yaml
 
 from data_utils.weapon_dataset import read_yolo_split
-from evaluation.metrics_detection import GroundTruth, Prediction, best_threshold_by_f1, evaluate_detections
+from evaluation.metrics_detection import GroundTruth, Prediction, best_threshold_by_f1, calibrate_thresholds, evaluate_detections
 
 RAW_SCORE = 0.001  # keep everything for AP; thresholds are applied by the metrics
 
@@ -86,10 +96,15 @@ def evaluate_weights(
     imgsz: int | None = None,
     providers: list[str] | None = None,
     class_thresholds: dict[str, float] | None = None,
+    max_fp_per_1000_negatives: float | None = None,
 ) -> dict[str, Any]:
     """Scores one split. ``score_threshold=None`` (val only) picks a threshold per class by F1 — only for classes that
     have ground truth in the split — plus their mean as the single fallback; ``class_thresholds`` applies calibrated
-    per-class operating points (the runtime's behaviour) when scoring test."""
+    per-class operating points (the runtime's behaviour) when scoring test.
+
+    ``max_fp_per_1000_negatives`` (default off): with ``score_threshold=None`` the per-class choice maximises F1 under
+    that false-alarm ceiling (``calibrate_thresholds``); in every case the report gains ``fp_cap`` saying whether the
+    measured rate on this split respects it."""
     truths, image_ids, paths, names = _ground_truth(data_yaml, split)
     if weights.suffix == ".json":
         predictions, latencies = predict_onnx(weights, paths, nms_iou=nms_iou, providers=providers)
@@ -97,12 +112,20 @@ def evaluate_weights(
         predictions, latencies = predict_pt(weights, paths, nms_iou=nms_iou, device=device, imgsz=imgsz)
     chosen = score_threshold
     per_class_best: dict[str, tuple[float, float]] = {}
-    if chosen is None:
+    calibration = None
+    if chosen is None and max_fp_per_1000_negatives is None:
         for name in names:
             if any(t.label == name for t in truths):  # a class absent from the split has no meaningful best threshold
                 per_class_best[name] = best_threshold_by_f1(predictions, truths, label=name)
         chosen = float(np.mean([t for t, _ in per_class_best.values()])) if per_class_best else 0.25
         class_thresholds = {name: t for name, (t, _) in per_class_best.items()}
+    elif chosen is None:
+        calibration = calibrate_thresholds(
+            predictions, truths, class_names=names, image_ids=image_ids, max_fp_per_1000_negatives=max_fp_per_1000_negatives
+        )
+        per_class_best = {name: (c.threshold, c.f1) for name, c in calibration.per_class.items()}
+        chosen = float(np.mean([t for t, _ in per_class_best.values()])) if per_class_best else 0.25
+        class_thresholds = calibration.thresholds()
     report = evaluate_detections(
         predictions, truths, class_names=names, image_ids=image_ids, score_threshold=chosen, class_thresholds=class_thresholds
     )
@@ -119,6 +142,19 @@ def evaluate_weights(
             "latency_ms_p95": round(float(np.percentile(latencies, 95)), 2) if latencies else None,
         }
     )
+    if max_fp_per_1000_negatives is not None:
+        measured = float(report.false_positives_per_1000_negative_frames)
+        out["fp_cap"] = {
+            "max_fp_per_1000_negatives": float(max_fp_per_1000_negatives),
+            "measured_fp_per_1000_negatives": round(measured, 2),
+            "negative_images": report.negative_images,
+            # measured with the fallback threshold for classes absent from the split too, i.e. what the runtime does
+            "cap_met": report.negative_images > 0 and measured <= float(max_fp_per_1000_negatives) + 1e-9,
+            "calibration": calibration.as_dict() if calibration is not None else None,
+        }
+        if calibration is not None:
+            for name, c in calibration.per_class.items():
+                out["per_class_best_threshold"][name].update({"fp_per_1000_negatives": round(c.fp_per_1000_negatives, 2), "cap_met": c.cap_met})
     return out
 
 
@@ -132,14 +168,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--nms-iou", type=float, default=0.6)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--imgsz", type=int)
+    parser.add_argument("--max-fp-per-1000", type=float, default=None, help="false-alarm ceiling per 1,000 negative frames (auto thresholds respect it; fixed ones are checked)")
+    parser.add_argument("--providers", default=None, help="ONNX Runtime providers for a manifest, comma-separated (default CPUExecutionProvider)")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     threshold = None if args.threshold == "auto" else float(args.threshold)
     if threshold is None and args.split == "test":
         print("refusing: choose the threshold on val (--split val --threshold auto), then pass it for test", file=sys.stderr)
         return 2
+    providers = [p.strip() for p in args.providers.split(",") if p.strip()] if args.providers else None
     report = evaluate_weights(
-        args.weights, args.data, split=args.split, score_threshold=threshold, nms_iou=args.nms_iou, device=args.device, imgsz=args.imgsz, class_thresholds=args.class_thresholds
+        args.weights,
+        args.data,
+        split=args.split,
+        score_threshold=threshold,
+        nms_iou=args.nms_iou,
+        device=args.device,
+        imgsz=args.imgsz,
+        providers=providers,
+        class_thresholds=args.class_thresholds,
+        max_fp_per_1000_negatives=args.max_fp_per_1000,
     )
     text = json.dumps(report, indent=2)
     print(text)

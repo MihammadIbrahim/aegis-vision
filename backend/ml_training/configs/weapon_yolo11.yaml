@@ -7,13 +7,19 @@ seed: 42
 deterministic: true
 
 # Architecture. COCO-pretrained starting points are downloaded by ultralytics on first use.
-#   yolo11m.pt  (20 M params; RTX 4080: batch 32 @ 640)   yolo11l.pt (25 M; batch 16–24)
-#   rtdetr-l.pt (32 M; batch 8–16; no NMS; slower on CPU)
+#   yolo11m.pt  (20 M params)   yolo11l.pt (25 M; ~1.5x slower, small gain on small objects)
+#   rtdetr-l.pt (32 M; no NMS; slower on CPU)
+# hcl-20 (RTX 5080 16 GB shared with other users, 14 GiB host RAM, NO swap): batch 16 + workers 2 keeps host RAM
+# for the dataloader (mosaic builds 4 images per sample per worker) well under the ~3-5 GiB usually free.
 model: yolo11m.pt
+# imgsz: 640 is the default. Weapons in CCTV frames are small (a handgun is often < 32 px at 1080p→640): 960 raises
+# small-object recall at ~2.2x the compute and needs batch 8 at most here. Decide after `prepare` from the box-size
+# histogram (conversion_report.json + ultralytics labels.jpg); if most weapon boxes are < 2 % of the image width, use
+# 960 (and export at 960: the runtime letterboxes to the manifest's input size).
 imgsz: 640
 epochs: 100
-batch: 32
-workers: 8
+batch: 16
+workers: 2           # dataloader processes; each holds mosaic buffers in host RAM: do not raise on hcl-20
 device: 0            # GPU index, "0,1" for two GPUs, or cpu
 amp: true            # fp16/bf16 mixed precision (ultralytics picks the dtype for the GPU)
 optimizer: AdamW
@@ -24,7 +30,7 @@ warmup_epochs: 3
 weight_decay: 0.0005
 patience: 25         # early stopping on val mAP50-95
 close_mosaic: 10     # last epochs without mosaic
-cache: false         # "ram" on the GPU server if memory allows
+cache: false         # never "ram" on hcl-20 (14 GiB, no swap): the OOM killer would end the run
 
 # CCTV augmentation (ultralytics hyper-parameters; albumentations blur/grey/CLAHE/JPEG are added automatically)
 augment:
@@ -46,15 +52,33 @@ augment:
 eval:
   score_threshold: auto   # chosen on val by F1, then applied to test; or a number
   nms_iou: 0.6
+  # False-alarm ceiling: per-class thresholds maximise F1 on val SUBJECT TO at most this many alarm frames per 1,000
+  # frames without any weapon (phones, wallets, empty scenes; all classes together). 20 = 2 % of negative frames,
+  # before the runtime's 3-frame confirmation and cooldown cut it further. Remove the key for plain F1.
+  max_fp_per_1000_negatives: 20.0
 
 # Dataset: converted once by `prepare` into one YOLO layout with a deterministic split. Output files are named
 # <tag>__<split>__<path>, so sources never overwrite each other. Frames are split by SEQUENCE (all frames of one video
 # in one split; see weapon_dataset.sequence_key): per source, `split_by: sequence|file`, `sequence_window` (frame
 # numbers grouped per window, default 100) and an optional `sequence_pattern` regex with a (?P<seq>...) group.
 # `prepare` writes <dataset_root>/data.yaml, which `train` uses unless `data:` names another file.
+# Taxonomy: [handgun, knife] for now. YouTube-GDD's "gun" includes rifles and shotguns, so mapping it to handgun teaches
+# "long gun = handgun". Alternative: classes: [firearm, knife] with pistol/gun → firearm. cv_inference's default
+# class_map (src/config.py) raises a WEAPON alert for weapon/handgun/pistol/rifle/knife but NOT for "firearm": that
+# label must be added there before such a model is deployed, or its detections are ignored. Decide after inspecting
+# the downloaded datasets; changing it later means re-running prepare and retraining.
 classes: [handgun, knife]
 dataset_root: datasets/weapons_yolo
 split_ratios: [0.8, 0.1, 0.1]
+# Labels are compared case-insensitively (Pistol = pistol). strict_labels: any source label that is neither in that
+# source's class_map nor in ignore_labels stops prepare before a single file is written, so an unexpected weapon label
+# can never become a silent "negative". ignore_labels = harmless look-alike objects and people: their boxes are dropped
+# and an image with only them is kept as a hard negative. A source may add its own `ignore_labels`.
+strict_labels: true
+ignore_labels: [billete, bill, monedero, purse, tarjeta, card, smartphone, cellphone, phone, wallet, person]
+# Identical pictures shipped by several sources (OD-WeaponDetection and Sohas share images) are kept once (SHA-256 of
+# the bytes) before splitting; prepare then re-hashes the layout and refuses any picture in two splits.
+dedupe_by_content: true
 sources:
   # OD-WeaponDetection "Weapons and similar handled objects" (Pascal VOC): map its labels, drop similar objects
   - path: datasets/raw/OD-WeaponDetection/Weapons_and_similar_handled_objects
