@@ -55,3 +55,4 @@ data/
 .env
 # Re-allow the tiny generated test graphs and the dataset placeholder docs (already tracked; not models or data).
 !backend/services/cv_inference/tests/fixtures/*.onnx
+!backend/services/cv_inference/scripts/cuda_conv_probe.onnx

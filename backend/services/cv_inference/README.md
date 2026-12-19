@@ -231,6 +231,24 @@ CV_API_BASE_URL=http://127.0.0.1:8000 CV_DETECTION_INGEST_TOKEN=... \
   - `CV_HUMAN_SCORE_THRESHOLD` and `CV_HUMAN_NMS_IOU`: overrides (defaults: YOLOX 0.35 / 0.45, YOLO11 the
     manifest's calibrated values);
   - `CV_DEVICE` (cpu | cuda | tensorrt | auto = TensorRT → CUDA → CPU; a missing provider is an error).
+- **GPU serving: `scripts/run_gpu.sh`** (same arguments as `python -m src.main`; `--check` runs the preflight only).
+  It sets `CV_DEVICE=cuda` and refuses `auto` / `tensorrt` (TensorRT is not installed on the GPU server, and there
+  `auto` picks TensorRT and fails instead of falling back). It puts the pip wheels' cuDNN
+  (`<site-packages>/nvidia/cudnn/lib`) and CUDA libraries (`nvidia/cu13/lib`, or the CUDA 12 split folders) first
+  on `LD_LIBRARY_PATH`, found from the serving interpreter; `CV_CUDNN_LIB=<dir>` overrides the cuDNN folder. Then a
+  **preflight** runs `scripts/cuda_conv_probe.onnx` (one 3×3 convolution) on the CUDA provider and checks the result.
+  The convolution matters: ONNX Runtime loads cuDNN only at the first `Conv`, so without cuDNN a session still
+  opens "on CUDA" and every real model then fails on its first frame (measured on the GPU server, 2026-12-17: the
+  person model failed with `NotImplemented` without the folder, and ran with it). Exit codes:
+  2 = bad `CV_DEVICE` / path, 3 = this onnxruntime has no CUDA provider, 4 = CUDA or cuDNN not usable,
+  5 = the service's packages are missing, 6 = probe model missing.
+  - `CV_PYTHON` picks the interpreter (default `backend/.venv/bin/python`). **That venv has the CPU onnxruntime
+    today**, so the preflight stops with exit 3 there: install `onnxruntime-gpu==1.31.0` (requirements.txt) and the
+    `nvidia-cudnn-cu13` wheel into the serving environment first. `ml_training/.venv` has both, but not the
+    service's own packages (pydantic-settings, …).
+  - Measured on the RTX 5080 (2026-12-17, warm single run, model only, no pre/post-processing):
+    human-yolo11n 2.1 ms per 640×640 frame, fight-swin3d-t 8.5 ms per 16-frame clip; the first run of each process
+    takes ~0.5–0.7 s (CUDA / cuDNN start-up).
 - **`--detector synthetic --script script.json`:** the test-only detector.
 - **`CV_TRACKER`:** `auto` (default) picks ByteTrack for real models and IoU for the synthetic one. ByteTrack
   tracks `person` detections only; other labels pass through untracked.
