@@ -159,7 +159,7 @@ def train(config: dict[str, Any]) -> Path:  # pragma: no cover - needs a CUDA GP
         gradient_accumulation_steps=int(t["gradient_accumulation_steps"]),
         learning_rate=float(t["learning_rate"]),
         lr_scheduler_type=t.get("lr_scheduler", "cosine"),
-        warmup_ratio=float(t.get("warmup_ratio", 0.03)),
+        warmup_steps=float(t.get("warmup_ratio", 0.03)),
         weight_decay=float(t.get("weight_decay", 0.0)),
         max_grad_norm=float(t.get("max_grad_norm", 0.3)),
         bf16=bool(t.get("bf16", True)),
