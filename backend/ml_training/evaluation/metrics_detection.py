@@ -180,7 +180,10 @@ def evaluate_detections(
     return DetectionReport(per_class, map50, map50_95, score_threshold, len(negatives), len(fp_images), rate, extra)
 
 
-def best_threshold_by_f1(predictions: Sequence[Prediction], truths: Sequence[GroundTruth], *, label: str, candidates: Sequence[float] = tuple(np.round(np.arange(0.05, 0.96, 0.05), 2).tolist())) -> tuple[float, float]:
+THRESHOLD_CANDIDATES: tuple[float, ...] = tuple(np.round(np.arange(0.05, 0.96, 0.05), 2).tolist())
+
+
+def best_threshold_by_f1(predictions: Sequence[Prediction], truths: Sequence[GroundTruth], *, label: str, candidates: Sequence[float] = THRESHOLD_CANDIDATES) -> tuple[float, float]:
     """The score threshold with the highest F1 for one class (chosen on the validation split)."""
     preds = [p for p in predictions if p.label == label]
     gts = [t for t in truths if t.label == label]
@@ -190,3 +193,156 @@ def best_threshold_by_f1(predictions: Sequence[Prediction], truths: Sequence[Gro
         if f1 > best[1]:
             best = (float(threshold), f1)
     return best
+
+
+# --- Operating points under a false-alarm ceiling -----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ThresholdChoice:
+    threshold: float
+    precision: float
+    recall: float
+    f1: float
+    fp_per_1000_negatives: float  # this class alone, on negative frames
+    cap_met: bool
+
+
+@dataclass
+class ThresholdCalibration:
+    """Per-class operating points and the combined false-alarm rate they give on negative frames (any class firing on
+    a frame without any object is one false alarm, which is what a guard sees)."""
+
+    per_class: dict[str, ThresholdChoice]
+    max_fp_per_1000_negatives: float | None
+    negative_images: int
+    combined_fp_per_1000_negatives: float
+    cap_met: bool
+    notes: list[str] = field(default_factory=list)
+
+    def thresholds(self) -> dict[str, float]:
+        return {name: choice.threshold for name, choice in self.per_class.items()}
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "max_fp_per_1000_negatives": self.max_fp_per_1000_negatives,
+            "negative_images": self.negative_images,
+            "combined_fp_per_1000_negatives": round(self.combined_fp_per_1000_negatives, 2),
+            "cap_met": self.cap_met,
+            "per_class": {
+                name: {
+                    "threshold": c.threshold,
+                    "precision": round(c.precision, 4),
+                    "recall": round(c.recall, 4),
+                    "f1": round(c.f1, 4),
+                    "fp_per_1000_negatives": round(c.fp_per_1000_negatives, 2),
+                    "cap_met": c.cap_met,
+                }
+                for name, c in self.per_class.items()
+            },
+            "notes": list(self.notes),
+        }
+
+
+def calibrate_thresholds(
+    predictions: Sequence[Prediction],
+    truths: Sequence[GroundTruth],
+    *,
+    class_names: Sequence[str],
+    image_ids: Sequence[str],
+    max_fp_per_1000_negatives: float | None = None,
+    candidates: Sequence[float] = THRESHOLD_CANDIDATES,
+) -> ThresholdCalibration:
+    """Per-class score thresholds that maximise F1 **subject to a false-alarm ceiling** on negative frames.
+
+    Only classes with ground truth in the split are calibrated (as in ``best_threshold_by_f1``). Without a cap the
+    choice is exactly ``best_threshold_by_f1``'s (highest F1, lowest threshold on ties). With a cap:
+
+    1. per class, the highest-F1 threshold whose own rate is ``<= cap`` (none feasible: the threshold with the lowest
+       rate, then the higher F1; ``cap_met`` false);
+    2. the classes fire on the same frames together, so while the **combined** rate (frames where any class fires)
+       exceeds the cap, the class whose nearest higher threshold that lowers the combined rate costs the least F1 is
+       raised to it (ties: the larger drop); when no higher threshold lowers it, ``cap_met`` is false.
+
+    The cap uses the same definition as ``evaluate_detections`` (images without any ground truth)."""
+    if max_fp_per_1000_negatives is not None and max_fp_per_1000_negatives < 0:
+        raise ValueError("max_fp_per_1000_negatives must be >= 0")
+    steps = sorted(float(c) for c in candidates)
+    if not steps:
+        raise ValueError("candidates must not be empty")
+    positives = {t.image_id for t in truths}
+    negatives = [i for i in image_ids if i not in positives]
+    negative_set = set(negatives)
+    scale = 1000.0 / len(negatives) if negatives else 0.0
+    notes: list[str] = []
+    cap = max_fp_per_1000_negatives
+    if cap is not None and not negatives:
+        notes.append("no negative frames in this split: the false-alarm cap cannot be measured and was not applied")
+        cap = None
+
+    table: dict[str, list[tuple[float, float, float, frozenset[str]]]] = {}  # class → per step (p, r, f1, fp frames)
+    for name in class_names:
+        gts = [t for t in truths if t.label == name]
+        if not gts:
+            continue  # a class absent from the split has no meaningful operating point
+        preds = [p for p in predictions if p.label == name]
+        rows = []
+        for threshold in steps:
+            precision, recall, f1 = precision_recall_f1(preds, gts, score_threshold=threshold)
+            fp_frames = frozenset(p.image_id for p in preds if p.score >= threshold and p.image_id in negative_set)
+            rows.append((precision, recall, f1, fp_frames))
+        table[name] = rows
+
+    def rate(frames: frozenset[str] | set[str]) -> float:
+        return scale * len(frames)
+
+    chosen: dict[str, int] = {}
+    for name, rows in table.items():
+        feasible = [i for i, row in enumerate(rows) if cap is None or rate(row[3]) <= cap + 1e-9]
+        if feasible:
+            chosen[name] = max(feasible, key=lambda i: (rows[i][2], -i))  # highest F1, lowest threshold on ties
+        else:
+            chosen[name] = min(range(len(rows)), key=lambda i: (rate(rows[i][3]), -rows[i][2], i))
+
+    def combined(selection: Mapping[str, int]) -> set[str]:
+        frames: set[str] = set()
+        for name, index in selection.items():
+            frames |= table[name][index][3]
+        return frames
+
+    if cap is not None:
+        while rate(combined(chosen)) > cap + 1e-9:
+            current = rate(combined(chosen))
+            moves = []  # per class: the nearest higher threshold that lowers the combined rate, and its F1 cost
+            for name, index in chosen.items():
+                for target in range(index + 1, len(steps)):
+                    lowered = current - rate(combined({**chosen, name: target}))
+                    if lowered > 1e-12:
+                        moves.append((table[name][index][2] - table[name][target][2], -lowered, name, target))
+                        break
+            if not moves:
+                notes.append("no higher candidate threshold lowers the combined false-alarm rate: cap not reachable")
+                break
+            _cost, _gain, name, target = min(moves)  # cheapest in F1, then the largest drop, then by name
+            chosen[name] = target
+
+    per_class = {}
+    for name, index in chosen.items():
+        precision, recall, f1, frames = table[name][index]
+        per_class[name] = ThresholdChoice(steps[index], precision, recall, f1, rate(frames), _within(rate(frames), max_fp_per_1000_negatives, cap))
+    total = rate(combined(chosen))
+    return ThresholdCalibration(
+        per_class=per_class,
+        max_fp_per_1000_negatives=max_fp_per_1000_negatives,
+        negative_images=len(negatives),
+        combined_fp_per_1000_negatives=total,
+        cap_met=_within(total, max_fp_per_1000_negatives, cap),
+        notes=notes,
+    )
+
+
+def _within(value: float, requested: float | None, applied: float | None) -> bool:
+    """No cap asked for: met. A cap asked for but not measurable (no negative frames): not met."""
+    if requested is None:
+        return True
+    return applied is not None and value <= applied + 1e-9

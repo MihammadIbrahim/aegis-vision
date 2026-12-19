@@ -17,7 +17,19 @@ Supported sources (``convert_dataset``):
 
 Class names are **mapped** through ``class_map`` in the config (dataset label → project class), so
 "pistol" and "handgun" from different datasets become one class, and classes outside the map (e.g.
-"wallet", "card" in Sohas) are dropped or kept as negatives.
+"wallet", "card" in Sohas) are dropped or kept as negatives. Labels are compared case-insensitively
+(``label.strip().lower()``: ``Pistol``, ``PISTOL`` and ``pistol`` are one label). With ``strict_labels`` every source label
+must be either mapped or listed in ``ignore_labels``; anything else is an error before a single file is written, so a
+misspelt or unexpected weapon label can never silently turn a weapon image into a "negative".
+
+VOC XML files are paired with their image by location, never by bare file name alone: the same folder first, then the
+mirrored folder (``annotations/x/1.xml`` ↔ ``images/x/1.jpg``), and a bare-name match only when it is unique in the
+source (an ambiguous one is an error). Image sizes always come from the image file itself (header only, EXIF rotation
+applied exactly as ``cv2.imread`` and ultralytics apply it), never from the XML ``<size>`` tag, which is often 0 or stale.
+
+Several sources can ship the very same picture (OD-WeaponDetection and Sohas come from the same group).
+``dedupe_by_content`` keeps one copy per SHA-256 of the file bytes across every source, before any split is chosen,
+and ``check_split_leakage`` re-hashes the written layout and proves that no picture sits in two splits.
 
 Splitting is by **sequence**, not by frame (``sequence_key``): frames cut from one video (``clip7_frame_0012``,
 ``clip7_frame_0013`` …, or the same folder) are grouped, and each group is hashed into one split
@@ -46,10 +58,11 @@ from typing import Literal
 
 import yaml
 
-from data_utils.common import Split, stable_split
+from data_utils.common import Split, sha256_of, stable_split
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 SourceFormat = Literal["yolo", "coco", "voc"]
+_EXAMPLES_PER_KIND = 10
 
 
 @dataclass(frozen=True)
@@ -76,16 +89,90 @@ class DatasetFormatError(ValueError):
     pass
 
 
+class UnknownLabelError(DatasetFormatError):
+    """A source label that is neither in ``class_map`` nor in ``ignore_labels`` while ``strict_labels`` is on."""
+
+
+@dataclass
+class ParseStats:
+    """What a parser skipped or doubted, with a few example paths per kind (written to ``conversion_report.json``)."""
+
+    counts: dict[str, int] = field(default_factory=dict)
+    examples: dict[str, list[str]] = field(default_factory=dict)
+
+    def add(self, kind: str, example: object | None = None) -> None:
+        self.counts[kind] = self.counts.get(kind, 0) + 1
+        if example is not None:
+            shown = self.examples.setdefault(kind, [])
+            if len(shown) < _EXAMPLES_PER_KIND:
+                shown.append(str(example))
+
+    def as_dict(self) -> dict[str, object]:
+        return {"counts": dict(self.counts), "examples": {k: list(v) for k, v in self.examples.items()}}
+
+
+# --- Labels ----------------------------------------------------------------------------------------------
+
+
+def normalize_label(label: str) -> str:
+    """The comparison form of a dataset label: ``" Pistol "`` → ``"pistol"``."""
+    return str(label).strip().lower()
+
+
+def normalized_class_map(class_map: Mapping[str, str]) -> dict[str, str]:
+    """``class_map`` keyed by ``normalize_label``; two spellings of one label that map to different classes is an
+    error (``{Gun: handgun, gun: knife}``)."""
+    out: dict[str, str] = {}
+    for source_label, target in class_map.items():
+        key = normalize_label(source_label)
+        if key in out and out[key] != target:
+            raise ValueError(f"class_map maps {key!r} (case-insensitively) to both {out[key]!r} and {target!r}")
+        out[key] = target
+    return out
+
+
+def find_unknown_labels(items: Iterable[AnnotatedImage], class_map: Mapping[str, str], ignore_labels: Iterable[str] = ()) -> dict[str, int]:
+    """Box labels (normalised) that are neither mapped nor ignored, with their counts."""
+    mapped = set(normalized_class_map(class_map))
+    ignored = {normalize_label(label) for label in ignore_labels}
+    unknown: dict[str, int] = {}
+    for item in items:
+        for box in item.boxes:
+            key = normalize_label(box.label)
+            if key not in mapped and key not in ignored:
+                unknown[key] = unknown.get(key, 0) + 1
+    return unknown
+
+
+def unknown_label_message(unknown: Mapping[str, Mapping[str, int]]) -> str:
+    listed = "; ".join(f"{source}: {dict(sorted(labels.items()))}" for source, labels in unknown.items())
+    return (
+        f"unmapped labels with strict_labels on ({listed}). Add each one to that source's class_map (a weapon) or to "
+        "ignore_labels (a harmless object such as a phone or wallet); nothing was written."
+    )
+
+
 # --- Parsers -------------------------------------------------------------------------------------------
+
+_EXIF_ORIENTATION = 0x0112
 
 
 def _image_size(path: Path) -> tuple[int, int]:
-    import cv2
+    """``(width, height)`` of the image as decoders present it, read from the file header without decoding pixels.
 
-    image = cv2.imread(str(path))
-    if image is None:
-        raise DatasetFormatError(f"cannot read image {path}")
-    return int(image.shape[1]), int(image.shape[0])
+    EXIF orientations 5–8 (rotated 90°) swap width and height, exactly as ``cv2.imread`` and ultralytics' loader do, so
+    normalised YOLO labels refer to the pixels training actually sees."""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            orientation = image.getexif().get(_EXIF_ORIENTATION, 1)
+    except (OSError, ValueError, SyntaxError) as error:  # PIL.UnidentifiedImageError is an OSError
+        raise DatasetFormatError(f"cannot read image {path}: {error}") from error
+    if width <= 0 or height <= 0:
+        raise DatasetFormatError(f"image {path} reports an empty size {width}x{height}")
+    return (int(height), int(width)) if orientation in (5, 6, 7, 8) else (int(width), int(height))
 
 
 def _split_from_path(path: Path) -> Split | None:
@@ -100,8 +187,10 @@ def _split_from_path(path: Path) -> Split | None:
     return None
 
 
-def parse_yolo(root: Path, names: Sequence[str]) -> list[AnnotatedImage]:
-    """``root/images/**`` with ``root/labels/**`` mirroring the path, YOLO text labels."""
+def parse_yolo(root: Path, names: Sequence[str], *, stats: ParseStats | None = None) -> list[AnnotatedImage]:
+    """``root/images/**`` with ``root/labels/**`` mirroring the path, YOLO text labels. Unreadable images are skipped
+    and counted in ``stats`` (``unreadable_image``)."""
+    stats = stats if stats is not None else ParseStats()
     images_dir, labels_dir = root / "images", root / "labels"
     if not images_dir.is_dir():
         raise DatasetFormatError(f"{images_dir} not found")
@@ -109,7 +198,11 @@ def parse_yolo(root: Path, names: Sequence[str]) -> list[AnnotatedImage]:
     for image_path in sorted(p for p in images_dir.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES):
         relative = image_path.relative_to(images_dir).with_suffix(".txt")
         label_path = labels_dir / relative
-        width, height = _image_size(image_path)
+        try:
+            width, height = _image_size(image_path)
+        except DatasetFormatError:
+            stats.add("unreadable_image", image_path)
+            continue
         boxes: list[Box] = []
         if label_path.is_file():
             for line in label_path.read_text(encoding="utf-8").splitlines():
@@ -145,45 +238,151 @@ def parse_coco(json_path: Path, images_dir: Path, split_hint: Split | None = Non
     return [item for item in by_image.values() if item.path.is_file()]
 
 
-def parse_voc(root: Path) -> list[AnnotatedImage]:
+# Folders that only say "these are the images / the annotations": ignored when an XML is paired with the image in the
+# mirrored folder (``annotations/pistol/1.xml`` ↔ ``images/pistol/1.jpg``). Split folders (train/test) are NOT ignored:
+# ``train/1.jpg`` and ``test/1.jpg`` are different pictures.
+_PAIRING_CONTAINER_DIRS = {"images", "image", "imgs", "img", "jpegimages", "annotations", "annotation", "annots", "xml",
+                           "xmls", "labels", "label"}
+
+
+def _pair_key(relative_parent: Path, stem: str) -> tuple[str, ...]:
+    kept = [part.lower() for part in relative_parent.parts if part.lower() not in _PAIRING_CONTAINER_DIRS]
+    return (*kept, stem.lower())
+
+
+class _ImageIndex:
+    """Every image under a VOC source, indexed three ways for ``_pair_image``."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.by_dir: dict[tuple[Path, str], list[Path]] = {}  # (folder, lower-case name or stem)
+        self.by_key: dict[tuple[str, ...], list[Path]] = {}  # mirrored-folder key
+        self.by_name: dict[str, list[Path]] = {}  # lower-case bare name or stem anywhere in the source
+        for path in sorted(p for p in root.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file()):
+            relative = path.relative_to(root)
+            for token in {path.name.lower(), path.stem.lower()}:
+                self.by_dir.setdefault((path.parent, token), []).append(path)
+                self.by_name.setdefault(token, []).append(path)
+            self.by_key.setdefault(_pair_key(relative.parent, path.stem), []).append(path)
+
+
+def _unique(matches: list[Path], xml_path: Path, what: str) -> Path | None:
+    distinct = sorted(set(matches))
+    if len(distinct) > 1:
+        shown = ", ".join(str(p) for p in distinct[:4])
+        raise DatasetFormatError(
+            f"{xml_path}: {what} matches {len(distinct)} images ({shown}); keep each XML next to its image or in the "
+            "mirrored annotations/ folder so the pairing is unambiguous"
+        )
+    return distinct[0] if distinct else None
+
+
+def _pair_image(xml_path: Path, tag_name: str, index: _ImageIndex) -> Path | None:
+    """The image an XML annotates, by location first (see module docstring). ``tag_name`` is the XML ``<filename>``."""
+    stem = xml_path.stem
+    tokens = [stem.lower()] + ([tag_name.lower()] if tag_name else [])
+    # 1. same folder: the XML's own stem first (how pairs are physically named), then its <filename> tag
+    for token in tokens:
+        found = _unique(index.by_dir.get((xml_path.parent, token), []), xml_path, f"{token!r} in its own folder")
+        if found is not None:
+            return found
+    # 2. mirrored folder: annotations/<sub>/x.xml ↔ images/<sub>/x.jpg
+    relative_parent = xml_path.parent.relative_to(index.root)
+    for name in [stem] + ([Path(tag_name).stem] if tag_name else []):
+        found = _unique(index.by_key.get(_pair_key(relative_parent, name), []), xml_path, f"{name!r} in the mirrored folder")
+        if found is not None:
+            return found
+    # 3. bare name anywhere in the source, only when unique (an ambiguous bare name is an error, never a guess)
+    for token in reversed(tokens):  # the tag names the exact file; the stem is the last resort
+        found = _unique(index.by_name.get(token, []), xml_path, f"the bare name {token!r}")
+        if found is not None:
+            return found
+    return None
+
+
+def _xml_size(node: ET.Element) -> tuple[int, int] | None:
+    size = node.find("size")
+    if size is None:
+        return None
+    try:
+        width, height = int(float(size.findtext("width") or 0)), int(float(size.findtext("height") or 0))
+    except ValueError:
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def parse_voc(root: Path, *, stats: ParseStats | None = None) -> list[AnnotatedImage]:
     """Pascal VOC: ``*.xml`` files anywhere under ``root`` (``annotations/`` and ``images/`` in
-    OD-WeaponDetection; XML next to images in Sohas)."""
+    OD-WeaponDetection; XML next to images in Sohas).
+
+    Pairing is by location (``_pair_image``); two XML files claiming one image, or a bare name that matches several
+    images, is a ``DatasetFormatError``. ``width`` / ``height`` are read from the image (``_image_size``); an XML
+    ``<size>`` that is missing, 0 or different is only counted in ``stats``. XML files without an image, unreadable
+    images, malformed XML and malformed boxes are skipped and counted."""
+    stats = stats if stats is not None else ParseStats()
     items: list[AnnotatedImage] = []
     xml_files = sorted(root.rglob("*.xml"))
     if not xml_files:
         raise DatasetFormatError(f"no VOC XML files under {root}")
-    image_index = {p.name: p for p in root.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES}
+    index = _ImageIndex(root)
+    claimed: dict[Path, Path] = {}
     for xml_path in xml_files:
-        tree = ET.parse(xml_path)
-        node = tree.getroot()
-        filename = node.findtext("filename") or xml_path.with_suffix(".jpg").name
-        image_path = image_index.get(filename) or image_index.get(xml_path.stem + ".jpg") or image_index.get(xml_path.stem + ".png")
-        if image_path is None:
+        try:
+            node = ET.parse(xml_path).getroot()
+        except ET.ParseError:
+            stats.add("malformed_xml", xml_path)
             continue
-        size = node.find("size")
-        if size is not None and size.findtext("width") and size.findtext("height"):
-            width, height = int(float(size.findtext("width"))), int(float(size.findtext("height")))  # type: ignore[arg-type]
-        else:
+        tag_name = Path((node.findtext("filename") or "").strip().replace("\\", "/")).name
+        image_path = _pair_image(xml_path, tag_name, index)
+        if image_path is None:
+            stats.add("xml_without_image", xml_path)
+            continue
+        if image_path in claimed:
+            raise DatasetFormatError(f"{claimed[image_path]} and {xml_path} both annotate {image_path}")
+        claimed[image_path] = xml_path
+        try:
             width, height = _image_size(image_path)
+        except DatasetFormatError:
+            stats.add("unreadable_image", image_path)
+            continue
+        declared = _xml_size(node)
+        if declared is None:
+            stats.add("xml_size_missing_or_zero", xml_path)
+        elif declared == (height, width) and width != height:
+            stats.add("xml_size_rotated", xml_path)  # EXIF-rotated photo: boxes may need checking by eye
+        elif declared != (width, height):
+            stats.add("xml_size_mismatch", f"{xml_path}: xml {declared[0]}x{declared[1]}, image {width}x{height}")
         boxes = []
         for obj in node.findall("object"):
             name = (obj.findtext("name") or "").strip()
             bndbox = obj.find("bndbox")
             if not name or bndbox is None:
+                stats.add("object_without_name_or_box", xml_path)
                 continue
-            x1, y1, x2, y2 = (float(bndbox.findtext(k) or 0) for k in ("xmin", "ymin", "xmax", "ymax"))
+            try:
+                x1, y1, x2, y2 = (float(bndbox.findtext(k) or 0) for k in ("xmin", "ymin", "xmax", "ymax"))
+            except ValueError:
+                stats.add("malformed_box", xml_path)
+                continue
             if x2 > x1 and y2 > y1:
                 boxes.append(Box(name, x1, y1, x2, y2))
-        items.append(AnnotatedImage(image_path, width, height, boxes, _split_from_path(xml_path.relative_to(root))))
+            else:
+                stats.add("empty_box", xml_path)
+        split_hint = _split_from_path(xml_path.relative_to(root)) or _split_from_path(image_path.relative_to(root))
+        items.append(AnnotatedImage(image_path, width, height, boxes, split_hint))
+        stats.add("paired")
     return items
 
 
 # --- Conversion -------------------------------------------------------------------------------------------
 
 
-def _yolo_line(box: Box, class_index: int, width: int, height: int) -> str:
+def _yolo_line(box: Box, class_index: int, width: int, height: int) -> str | None:
+    """The normalised label line, or ``None`` when the box lies entirely outside the image once clipped."""
     x1, y1 = max(0.0, box.x1), max(0.0, box.y1)
     x2, y2 = min(float(width), box.x2), min(float(height), box.y2)
+    if x2 <= x1 or y2 <= y1:
+        return None
     cx, cy = (x1 + x2) / 2 / width, (y1 + y2) / 2 / height
     w, h = (x2 - x1) / width, (y2 - y1) / height
     return f"{class_index} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}"
@@ -194,10 +393,23 @@ class ConversionReport:
     images: dict[str, int] = field(default_factory=dict)
     boxes: dict[str, int] = field(default_factory=dict)
     negatives: dict[str, int] = field(default_factory=dict)
-    dropped_labels: dict[str, int] = field(default_factory=dict)
+    dropped_labels: dict[str, int] = field(default_factory=dict)  # every unmapped label, ignored ones included
+    ignored_labels: dict[str, int] = field(default_factory=dict)  # the subset listed in ignore_labels
+    boxes_outside_image: int = 0
+    images_dropped_bad_box: int = 0
+    parse: dict[str, object] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, object]:
-        return {"images": self.images, "boxes": self.boxes, "negatives": self.negatives, "dropped_labels": self.dropped_labels}
+        return {
+            "images": self.images,
+            "boxes": self.boxes,
+            "negatives": self.negatives,
+            "dropped_labels": self.dropped_labels,
+            "ignored_labels": self.ignored_labels,
+            "boxes_outside_image": self.boxes_outside_image,
+            "images_dropped_bad_box": self.images_dropped_bad_box,
+            "parse": self.parse,
+        }
 
 
 _LAYOUT_DIRS = {"images", "labels", "annotations", "annotation", "jpegimages", "train", "training", "val", "valid",
@@ -260,18 +472,29 @@ def write_yolo_dataset(
     split_by: SplitBy = "sequence",
     sequence_window: int = 100,
     sequence_pattern: str | None = None,
+    strict_labels: bool = False,
+    ignore_labels: Iterable[str] = (),
 ) -> ConversionReport:
     """Writes the YOLO layout and ``data.yaml``. ``class_map`` maps source labels to project class
-    names (anything not in it is dropped; an image left without boxes becomes a negative).
+    names, case-insensitively (anything not in it is dropped; an image left without boxes becomes a negative).
+    With ``strict_labels`` a label that is neither mapped nor in ``ignore_labels`` raises ``UnknownLabelError``
+    before anything is written.
 
     Files are named ``<source_tag>__<split>__<path inside source_root>``; ``split_by="sequence"`` (default) keeps every
     frame of one video / sequence in one split (see ``sequence_key``)."""
     if split_by not in ("sequence", "file"):
         raise ValueError("split_by must be 'sequence' or 'file'")
     index_of = {name: i for i, name in enumerate(class_names)}
-    for mapped in class_map.values():
+    lookup = normalized_class_map(class_map)
+    for mapped in lookup.values():
         if mapped not in index_of:
             raise ValueError(f"class_map target {mapped!r} is not in class_names {list(class_names)}")
+    ignored = {normalize_label(label) for label in ignore_labels}
+    items = list(items)
+    if strict_labels:
+        unknown = find_unknown_labels(items, lookup, ignored)
+        if unknown:
+            raise UnknownLabelError(unknown_label_message({source_tag: unknown}))
     tag = slug(source_tag)
     report = ConversionReport()
     splits: tuple[Split, ...] = ("train", "val", "test")
@@ -287,12 +510,25 @@ def write_yolo_dataset(
             unit = sequence_key(relative, window=sequence_window, pattern=sequence_pattern) if split_by == "sequence" else relative.as_posix()
             split = splits[stable_split(f"{tag}:{unit}", ratios, seed)]
         lines = []
+        outside = 0
         for box in item.boxes:
-            target = class_map.get(box.label)
+            target = lookup.get(normalize_label(box.label))
             if target is None:
                 report.dropped_labels[box.label] = report.dropped_labels.get(box.label, 0) + 1
+                if normalize_label(box.label) in ignored:
+                    report.ignored_labels[box.label] = report.ignored_labels.get(box.label, 0) + 1
                 continue
-            lines.append(_yolo_line(box, index_of[target], item.width, item.height))
+            line = _yolo_line(box, index_of[target], item.width, item.height)
+            if line is None:
+                outside += 1
+            else:
+                lines.append(line)
+        if outside:
+            # a weapon box that misses the image means the annotation does not fit this picture: writing the image
+            # would leave that weapon unlabelled (a false "background" sample), so the whole image is left out
+            report.boxes_outside_image += outside
+            report.images_dropped_bad_box += 1
+            continue
         if not lines and not keep_negatives:
             continue
         flat = "__".join(slug(part) for part in relative.with_suffix("").parts)
@@ -347,23 +583,12 @@ def convert_dataset(
     **kwargs: object,
 ) -> ConversionReport:
     """Parses one source and writes it into ``out_root`` (see ``write_yolo_dataset``). ``source_tag`` (default: the
-    source folder's name) prefixes every output file, so sources never collide."""
-    root = images_dir if (fmt == "coco" and images_dir is not None) else (source if source.is_dir() else source.parent)
-    if fmt == "yolo":
-        if not source_names:
-            raise ValueError("source_names (the source dataset's class list) is required for yolo input")
-        items = parse_yolo(source, source_names)
-    elif fmt == "coco":
-        json_files = sorted(source.rglob("*.json")) if source.is_dir() else [source]
-        items = []
-        for json_file in json_files:
-            hint = _split_from_path(json_file.relative_to(source if source.is_dir() else source.parent))
-            items.extend(parse_coco(json_file, images_dir or (source if source.is_dir() else source.parent), hint))
-    elif fmt == "voc":
-        items = parse_voc(source)
-    else:
-        raise ValueError(f"unknown format {fmt}")
-    return write_yolo_dataset(
+    source folder's name) prefixes every output file, so sources never collide. Several sources that may share
+    pictures should go through ``training_scripts.train_weapon_detector.prepare``, which removes cross-source
+    duplicates (``dedupe_by_content``) before writing."""
+    stats = ParseStats()
+    items, root = parse_source(source, fmt, source_names=source_names, images_dir=images_dir, stats=stats)
+    report = write_yolo_dataset(
         items,
         out_root,
         class_names=class_names,
@@ -372,6 +597,138 @@ def convert_dataset(
         source_root=root,
         **kwargs,  # type: ignore[arg-type]
     )
+    report.parse = stats.as_dict()
+    return report
+
+
+def parse_source(
+    source: Path,
+    fmt: SourceFormat,
+    *,
+    source_names: Sequence[str] | None = None,
+    images_dir: Path | None = None,
+    stats: ParseStats | None = None,
+) -> tuple[list[AnnotatedImage], Path]:
+    """The annotated images of one source and the root their output names are made relative to."""
+    root = images_dir if (fmt == "coco" and images_dir is not None) else (source if source.is_dir() else source.parent)
+    if fmt == "yolo":
+        if not source_names:
+            raise ValueError("source_names (the source dataset's class list) is required for yolo input")
+        items = parse_yolo(source, source_names, stats=stats)
+    elif fmt == "coco":
+        json_files = sorted(source.rglob("*.json")) if source.is_dir() else [source]
+        items = []
+        for json_file in json_files:
+            hint = _split_from_path(json_file.relative_to(source if source.is_dir() else source.parent))
+            items.extend(parse_coco(json_file, images_dir or (source if source.is_dir() else source.parent), hint))
+    elif fmt == "voc":
+        items = parse_voc(source, stats=stats)
+    else:
+        raise ValueError(f"unknown format {fmt}")
+    return items, root
+
+
+# --- Duplicates and leakage ---------------------------------------------------------------------------------
+
+
+@dataclass
+class DedupeReport:
+    images: int = 0
+    unique: int = 0
+    removed: int = 0
+    removed_cross_source: int = 0  # copies whose kept twin came from another source
+    removed_per_source: dict[str, int] = field(default_factory=dict)
+    label_conflicts: int = 0  # identical pictures whose copies disagree on the mapped labels (positive copy kept)
+    examples: list[dict[str, object]] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "images": self.images,
+            "unique": self.unique,
+            "removed": self.removed,
+            "removed_cross_source": self.removed_cross_source,
+            "removed_per_source": dict(self.removed_per_source),
+            "label_conflicts": self.label_conflicts,
+            "examples": list(self.examples),
+        }
+
+
+def dedupe_by_content(sources: Sequence[tuple[str, Sequence[AnnotatedImage], Mapping[str, str]]]) -> tuple[list[list[AnnotatedImage]], DedupeReport]:
+    """Keeps one copy of every picture (SHA-256 of the file bytes) across ``sources`` = ``[(tag, items, class_map)]``.
+
+    Runs before any split is chosen, so a picture shipped by two datasets (or twice by one) can only ever land in one
+    split. The copy kept is the one with the most mapped boxes (a labelled weapon beats an unlabelled copy of the same
+    picture, which would otherwise teach "this weapon is background"), then the earliest source in config order, then
+    the earliest file. Returns the kept items per source, in their original order."""
+    report = DedupeReport()
+    copies: dict[str, list[tuple[int, int, int, frozenset[str]]]] = {}  # digest → (source, item, mapped boxes, labels)
+    for s, (_tag, items, class_map) in enumerate(sources):
+        lookup = normalized_class_map(class_map)
+        for i, item in enumerate(items):
+            try:
+                digest = sha256_of(item.path)
+            except OSError as error:
+                raise DatasetFormatError(f"cannot hash {item.path}: {error}") from error
+            mapped = [lookup[normalize_label(b.label)] for b in item.boxes if normalize_label(b.label) in lookup]
+            copies.setdefault(digest, []).append((s, i, len(mapped), frozenset(mapped)))
+            report.images += 1
+    keep: set[tuple[int, int]] = set()
+    for digest, group in copies.items():
+        best = min(group, key=lambda c: (-c[2], c[0], c[1]))
+        keep.add((best[0], best[1]))
+        if len(group) == 1:
+            continue
+        conflict = len({c[3] for c in group}) > 1
+        report.label_conflicts += int(conflict)
+        for s, i, _n, _labels in group:
+            if (s, i) == (best[0], best[1]):
+                continue
+            tag = sources[s][0]
+            report.removed += 1
+            report.removed_per_source[tag] = report.removed_per_source.get(tag, 0) + 1
+            report.removed_cross_source += int(s != best[0])
+            if len(report.examples) < _EXAMPLES_PER_KIND:
+                report.examples.append(
+                    {"sha256": digest, "kept": str(sources[best[0]][1][best[1]].path), "removed": str(sources[s][1][i].path), "label_conflict": conflict}
+                )
+    report.unique = len(copies)
+    kept = [[item for i, item in enumerate(items) if (s, i) in keep] for s, (_tag, items, _map) in enumerate(sources)]
+    return kept, report
+
+
+def check_split_leakage(root: Path, *, splits: Sequence[str] = ("train", "val", "test"), raise_on_leak: bool = False) -> dict[str, object]:
+    """Re-hashes every image of the written layout (SHA-256 of the bytes, through symlinks) and counts pictures that
+    sit in two splits, and duplicates inside one split. ``raise_on_leak`` makes any cross-split overlap an error."""
+    hashes: dict[str, dict[str, list[str]]] = {}
+    for split in splits:
+        folder = root / "images" / split
+        found: dict[str, list[str]] = {}
+        if folder.is_dir():
+            for path in sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES):
+                try:
+                    found.setdefault(sha256_of(path), []).append(path.name)
+                except OSError as error:  # e.g. a symlink whose source file was moved
+                    raise DatasetFormatError(f"cannot read {path}: {error}") from error
+        hashes[split] = found
+    overlap: dict[str, int] = {}
+    examples: list[dict[str, str]] = []
+    for a_index, a in enumerate(splits):
+        for b in splits[a_index + 1 :]:
+            shared = sorted(set(hashes[a]) & set(hashes[b]))
+            overlap[f"{a}-{b}"] = len(shared)
+            for digest in shared[: _EXAMPLES_PER_KIND - len(examples)]:
+                examples.append({"sha256": digest, a: hashes[a][digest][0], b: hashes[b][digest][0]})
+    within = {split: sum(len(names) - 1 for names in found.values()) for split, found in hashes.items()}
+    result: dict[str, object] = {
+        "images_hashed": {split: sum(len(n) for n in found.values()) for split, found in hashes.items()},
+        "cross_split_overlap": overlap,
+        "duplicates_within_split": within,
+        "leak_free": not any(overlap.values()),
+        "examples": examples,
+    }
+    if raise_on_leak and not result["leak_free"]:
+        raise DatasetFormatError(f"the same picture sits in two splits under {root}: {overlap}; examples {examples[:3]}")
+    return result
 
 
 # --- Reading the converted layout --------------------------------------------------------------------------
@@ -397,8 +754,11 @@ def read_yolo_split(root: Path, split: Split) -> list[AnnotatedImage]:
     return items
 
 
-def verify_layout(root: Path) -> dict[str, dict[str, int]]:
-    """Counts images, labelled images and negatives per split; raises if the layout is incomplete."""
+def verify_layout(root: Path, *, check_leakage: bool = False) -> dict[str, dict[str, int]]:
+    """Counts images, labelled images and negatives per split; raises if the layout is incomplete, and with
+    ``check_leakage`` also if one picture sits in two splits (``check_split_leakage``)."""
+    if check_leakage:
+        check_split_leakage(root, raise_on_leak=True)
     data_yaml = root / "data.yaml"
     if not data_yaml.is_file():
         raise DatasetFormatError(f"{data_yaml} is missing: run convert_dataset first")
@@ -409,7 +769,10 @@ def verify_layout(root: Path) -> dict[str, dict[str, int]]:
         if not images.is_dir() or not labels.is_dir():
             raise DatasetFormatError(f"split {split!r} is missing images/ or labels/ under {root}")
         files = [p for p in images.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES]
-        negatives = sum(1 for p in files if not (labels / (p.stem + ".txt")).read_text(encoding="utf-8").strip() if (labels / (p.stem + ".txt")).is_file())
-        missing = sum(1 for p in files if not (labels / (p.stem + ".txt")).is_file())
+        # existence first: the old generator read the label before checking it existed, so one missing label file
+        # crashed verification instead of being counted in missing_label_files
+        present = [labels / (p.stem + ".txt") for p in files if (labels / (p.stem + ".txt")).is_file()]
+        negatives = sum(1 for label in present if not label.read_text(encoding="utf-8").strip())
+        missing = len(files) - len(present)
         summary[split] = {"images": len(files), "negatives": negatives, "missing_label_files": missing}
     return summary

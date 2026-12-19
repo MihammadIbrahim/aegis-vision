@@ -74,7 +74,8 @@ def train_detector(config: dict[str, Any], *, config_path: Path | None = None) -
     data_yaml = data_yaml_of(config)
     if not data_yaml.is_file():
         raise FileNotFoundError(f"dataset file {data_yaml} not found; convert the dataset first (see README)")
-    model = load_detector(config["model"])
+    resume_from = config.get("resume")  # an interrupted run's weights/last.pt: ultralytics restores its own train args
+    model = load_detector(str(resume_from) if resume_from else config["model"])
     augment = {**DEFAULT_AUGMENT, **(config.get("augment") or {})}
     train_args: dict[str, Any] = {
         "data": str(data_yaml),
@@ -106,21 +107,36 @@ def train_detector(config: dict[str, Any], *, config_path: Path | None = None) -
     if config.get("freeze") is not None:
         train_args["freeze"] = config["freeze"]
     logger.info("ultralytics train args: %s", train_args)
-    results = model.train(**train_args)
+    results = model.train(resume=True, data=str(data_yaml)) if resume_from else model.train(**train_args)
     run_dir = Path(results.save_dir)
     best = run_dir / "weights" / "best.pt"
     dump_config(config, run_dir / "train_config.yaml")
 
     eval_cfg = config.get("eval") or {}
     nms_iou = float(eval_cfg.get("nms_iou", 0.6))
-    val_report = evaluate_weights(best, data_yaml, split="val", score_threshold=None, nms_iou=nms_iou, device=config.get("device", 0))
+    # Optional false-alarm ceiling (alarm frames per 1,000 frames without any object): the val operating points
+    # maximise F1 under it, and test reports whether it still holds. Absent (e.g. human_yolo.yaml): plain F1, as before.
+    fp_cap = eval_cfg.get("max_fp_per_1000_negatives")
+    fp_cap = float(fp_cap) if fp_cap is not None else None
+    val_report = evaluate_weights(
+        best, data_yaml, split="val", score_threshold=None, nms_iou=nms_iou, device=config.get("device", 0), max_fp_per_1000_negatives=fp_cap
+    )
+    if fp_cap is not None and not val_report["fp_cap"]["cap_met"]:
+        logger.warning("val: no thresholds keep false alarms under %.1f per 1,000 negative frames (measured %.2f)", fp_cap, val_report["fp_cap"]["measured_fp_per_1000_negatives"])
     chosen = float(val_report["chosen_threshold"]) if eval_cfg.get("score_threshold", "auto") == "auto" else float(eval_cfg["score_threshold"])
     # Per-class operating points chosen on val travel to test (and, through summary.json, into the manifest).
     class_thresholds = {name: float(entry["threshold"]) for name, entry in (val_report.get("per_class_best_threshold") or {}).items()}
     if eval_cfg.get("score_threshold", "auto") != "auto":
         class_thresholds = {}
     test_report = evaluate_weights(
-        best, data_yaml, split="test", score_threshold=chosen, nms_iou=nms_iou, device=config.get("device", 0), class_thresholds=class_thresholds
+        best,
+        data_yaml,
+        split="test",
+        score_threshold=chosen,
+        nms_iou=nms_iou,
+        device=config.get("device", 0),
+        class_thresholds=class_thresholds,
+        max_fp_per_1000_negatives=fp_cap,
     )
     summary = {
         "task": config.get("task", "weapon_detection"),
@@ -131,6 +147,7 @@ def train_detector(config: dict[str, Any], *, config_path: Path | None = None) -
         "epochs_trained": int(getattr(results, "epoch", train_args["epochs"]) or train_args["epochs"]),
         "chosen_score_threshold": chosen,
         "class_thresholds": class_thresholds,
+        "max_fp_per_1000_negatives": fp_cap,
         "nms_iou": nms_iou,
         "val": val_report,
         "test": test_report,
