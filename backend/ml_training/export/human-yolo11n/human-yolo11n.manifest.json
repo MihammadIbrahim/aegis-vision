@@ -1,0 +1,111 @@
+{
+  "manifest_version": 1,
+  "name": "human-yolo11n",
+  "version": "1.0.0",
+  "task": "human_detection",
+  "architecture": "YOLO (best)",
+  "framework": "torch 2.14.1+cu130, torchvision 0.29.1+cu130, onnx 1.23.2, ultralytics 8.4.189",
+  "file": "human-yolo11n.onnx",
+  "sha256": "0ceee21a48f878ba20d18c23d9c33a1d17e5cd2d13d9b9d7497e9fa5ddfa8c36",
+  "size_bytes": 10501731,
+  "input": {
+    "name": "images",
+    "shape": [
+      "batch",
+      3,
+      640,
+      640
+    ],
+    "layout": "NCHW",
+    "dtype": "float32",
+    "color_order": "RGB",
+    "scale": 0.00392156862745098,
+    "mean": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "std": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "letterbox_pad_value": 114,
+    "clip_len": null,
+    "target_fps": null,
+    "resize_short": null,
+    "crop": null,
+    "resize_mode": "short_side_center_crop"
+  },
+  "output": {
+    "name": "output0",
+    "shape": [
+      "batch",
+      5,
+      "anchors"
+    ],
+    "format": "ultralytics-detect-v1",
+    "box_format": "xywh-pixels"
+  },
+  "class_labels": [
+    "person"
+  ],
+  "thresholds": {
+    "nms_iou": 0.6,
+    "score": 0.3,
+    "score_person": 0.3
+  },
+  "dataset": {
+    "data_yaml": "/home/ai_cctv/aegis-vision/backend/ml_training/datasets/crowdhuman_yolo/data.yaml",
+    "notes": ""
+  },
+  "training": {
+    "commit": "3ebd8ab",
+    "finished_at": "2026-12-15T15:59:16+00:00",
+    "run_dir": "/home/ai_cctv/aegis-vision/backend/ml_training/experiments/runs/human_yolo11n",
+    "config": "configs/human_yolo.yaml",
+    "checkpoint": "/home/ai_cctv/aegis-vision/backend/ml_training/experiments/runs/human_yolo11n/weights/best.pt"
+  },
+  "metrics": {
+    "score_threshold": 0.3,
+    "mAP50": 0.8183,
+    "mAP50_95": 0.4736,
+    "per_class": {
+      "person": {
+        "precision": 0.8492,
+        "recall": 0.7223,
+        "f1": 0.7806,
+        "AP50": 0.8183,
+        "AP50_95": 0.4736,
+        "support": 99481
+      }
+    },
+    "negative_images": 0,
+    "false_positive_images": 0,
+    "false_positives_per_1000_negative_frames": 0.0,
+    "threshold_person": 0.3,
+    "split": "test",
+    "images": 4370,
+    "weights": "/home/ai_cctv/aegis-vision/backend/ml_training/experiments/runs/human_yolo11n/weights/best.pt",
+    "chosen_threshold": 0.3,
+    "per_class_best_threshold": {},
+    "class_thresholds": {
+      "person": 0.3
+    },
+    "latency_ms_mean": 9.33,
+    "latency_ms_p95": 26.74
+  },
+  "export": {
+    "opset": 17,
+    "dynamic_batch": true,
+    "simplified": true,
+    "parity_max_abs_diff": 0.000946044921875,
+    "parity_tolerance": 0.001,
+    "parity_passed": true,
+    "exported_at": "2026-12-16T05:58:12+00:00",
+    "exporter": "export.export_to_onnx (ultralytics export + onnxsim)"
+  },
+  "license": "AGPL-3.0 (ultralytics; an Ultralytics Enterprise licence is needed for commercial use). Dataset licences: see datasets/README.md",
+  "notes": "",
+  "embedding_tta": "none"
+}
