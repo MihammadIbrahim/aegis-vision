@@ -207,6 +207,17 @@ class SqlPersonSearchRepository:
         ).first()
         return None if row is None else str(row[0])
 
+    async def vectors(self, observation_ids: list[UUID]) -> dict[UUID, list[float]]:
+        """The appearance vectors of these observations of the actor's campus (for the margin rule, decision D-031)."""
+        if not observation_ids:
+            return {}
+        rows = await self._run(
+            "SELECT o.id, o.embedding::text AS embedding FROM reid_observations o "
+            "WHERE o.id = ANY (CAST(:ids AS uuid[])) AND o.organization_id = :org AND o.campus_id = :campus",
+            {"ids": [str(i) for i in observation_ids]},
+        )
+        return {r.id: [float(v) for v in json.loads(r.embedding)] for r in rows}
+
     async def nearest(
         self,
         vector: str,

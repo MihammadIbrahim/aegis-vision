@@ -96,6 +96,7 @@ def _service(actor: User | None, session: AsyncSession, request: Request) -> Per
         likely=likely,
         uncertain=uncertain,
         max_results=settings.person_search_max_results,
+        margin=settings.reid_match_margin,
         embedder=(lambda: load_embedder(manifest)) if manifest else None,
         incidents=incident_service(actor, session) if actor is not None else None,
         evidence=evidence_vault(actor, session, request) if actor is not None else None,

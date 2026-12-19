@@ -135,6 +135,8 @@ class Settings(BaseSettings):
     reid_model_manifest: str | None = None
     reid_likely_threshold: float | None = Field(default=None, gt=0, le=1)
     reid_uncertain_threshold: float | None = Field(default=None, gt=0, le=1)
+    # A LIKELY_MATCH also needs no different-looking result within this similarity (else UNCERTAIN; 0 = off).
+    reid_match_margin: float = Field(default=0.05, ge=0, le=1)
     person_search_max_results: int = Field(default=50, ge=1, le=500)
     camera_health_check_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
     ffmpeg_path: str = "ffmpeg"  # evidence clips and snapshots are cut with ffmpeg
