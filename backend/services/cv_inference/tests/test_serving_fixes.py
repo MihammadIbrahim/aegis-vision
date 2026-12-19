@@ -109,6 +109,30 @@ def test_a_yolo11_model_that_cannot_be_loaded_falls_back_to_yolox(tmp_path: Path
         build_human_detector(settings(human_manifest=tmp_path / "human.manifest.json", human_model_spec=Path("x")))
 
 
+def test_a_yolo11_export_with_symbolic_height_and_width_loads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ultralytics exporter (``dynamic=True``) names height and width as well as batch: the deployed
+    human-yolo11n.onnx reports ['batch', 3, 'height', 'width']. It accepts the manifest's 640 × 640, so it loads;
+    a model with a different fixed size is still refused."""
+    from src import model_loader
+
+    real = model_loader.OnnxRuntimeAdapter.input_details
+
+    def symbolic(self: object) -> list[tuple[str, list[object]]]:
+        return [(name, [shape[0], shape[1], "height", "width"]) for name, shape in real(self)]  # type: ignore[arg-type]
+
+    monkeypatch.setattr(model_loader.OnnxRuntimeAdapter, "input_details", symbolic)
+    detector = UltralyticsHumanDetector(HUMAN)
+    detections = detector.detect(frame_of(uuid4(), 0, tinted(100, 230)))  # score 0.9
+    assert [d.label for d in detections] == ["person"]
+
+    def other_fixed_size(self: object) -> list[tuple[str, list[object]]]:
+        return [(name, [shape[0], shape[1], 320, 320]) for name, shape in real(self)]  # type: ignore[arg-type]
+
+    monkeypatch.setattr(model_loader.OnnxRuntimeAdapter, "input_details", other_fixed_size)
+    with pytest.raises(ModelLoadError, match="does not match the manifest"):
+        UltralyticsHumanDetector(HUMAN)
+
+
 @requires_real_model
 def test_the_yolox_fallback_is_used_when_the_yolo11_manifest_is_broken(tmp_path: Path) -> None:
     broken = json.loads(HUMAN.read_text())
