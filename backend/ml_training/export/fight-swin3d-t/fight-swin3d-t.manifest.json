@@ -1,0 +1,162 @@
+{
+  "manifest_version": 1,
+  "name": "fight-swin3d-t",
+  "version": "1.0.0",
+  "task": "violence_classification",
+  "architecture": "swin3d_t (torchvision, Kinetics-400 pre-trained)",
+  "framework": "torch 2.14.1+cu130, torchvision 0.29.1+cu130, onnx 1.23.2",
+  "file": "fight-swin3d-t.onnx",
+  "sha256": "e2f7773e3bf3febac43079730fe30cdfa0eaca41bc6454a9321d22db7db8500b",
+  "size_bytes": 246668681,
+  "input": {
+    "name": "clips",
+    "shape": [
+      "batch",
+      3,
+      16,
+      224,
+      224
+    ],
+    "layout": "NCTHW",
+    "dtype": "float32",
+    "color_order": "RGB",
+    "scale": 0.00392156862745098,
+    "mean": [
+      0.43216,
+      0.394666,
+      0.37645
+    ],
+    "std": [
+      0.22803,
+      0.22145,
+      0.216989
+    ],
+    "letterbox_pad_value": null,
+    "clip_len": 16,
+    "target_fps": 5.0,
+    "resize_short": null,
+    "crop": 224,
+    "resize_mode": "letterbox"
+  },
+  "output": {
+    "name": "probabilities",
+    "shape": [
+      "batch",
+      2
+    ],
+    "format": "softmax-probabilities",
+    "box_format": null
+  },
+  "class_labels": [
+    "normal",
+    "violence"
+  ],
+  "thresholds": {
+    "violence_probability": 0.09268777817487717
+  },
+  "dataset": {
+    "sources": [
+      {
+        "root": "datasets/raw/RWF-2000",
+        "layout": "rwf2000"
+      },
+      {
+        "root": "datasets/raw/RLVS",
+        "layout": "rlvs"
+      },
+      {
+        "root": "datasets/raw/UCF-Crime",
+        "layout": "ucfcrime",
+        "ucf_extended": false,
+        "annotations": "datasets/raw/UCF-Crime/Temporal_Anomaly_Annotation_for_Testing_Videos.txt"
+      }
+    ],
+    "videos_per_split": {
+      "train": {
+        "violence": 1435,
+        "normal": 2094
+      },
+      "val": {
+        "violence": 227,
+        "normal": 353
+      },
+      "test": {
+        "violence": 346,
+        "normal": 503
+      }
+    },
+    "notes": ""
+  },
+  "training": {
+    "commit": "3ebd8ab",
+    "finished_at": "2026-12-11T13:03:53+00:00",
+    "run_dir": "experiments/runs/fight_swin3d_t",
+    "config": "configs/fight_video_swin.yaml",
+    "best_epoch": 16,
+    "compute": "cuda (NVIDIA GeForce RTX 5080), bf16 autocast",
+    "checkpoint": "/home/ai_cctv/aegis-vision/backend/ml_training/experiments/runs/fight_swin3d_t/best.pt"
+  },
+  "metrics": {
+    "threshold": 0.0927,
+    "threshold_was_chosen_here": false,
+    "clips": 2186,
+    "videos": 849,
+    "clip_level": {
+      "threshold": 0.0927,
+      "accuracy": 0.9378,
+      "precision": 0.8934,
+      "recall": 0.9251,
+      "f1": 0.909,
+      "specificity": 0.9442,
+      "false_alarm_rate": 0.0558,
+      "roc_auc": 0.9741,
+      "pr_auc": 0.964,
+      "confusion": {
+        "tp": 679,
+        "fp": 81,
+        "fn": 55,
+        "tn": 1371
+      },
+      "support": {
+        "positive": 734,
+        "negative": 1452
+      }
+    },
+    "video_level": {
+      "threshold": 0.0927,
+      "accuracy": 0.9176,
+      "precision": 0.869,
+      "recall": 0.9393,
+      "f1": 0.9028,
+      "specificity": 0.9026,
+      "false_alarm_rate": 0.0974,
+      "roc_auc": 0.9754,
+      "pr_auc": 0.9724,
+      "confusion": {
+        "tp": 325,
+        "fp": 49,
+        "fn": 21,
+        "tn": 454
+      },
+      "support": {
+        "positive": 346,
+        "negative": 503
+      }
+    },
+    "latency_ms_per_clip_mean": 11.69,
+    "latency_ms_per_clip_p95": 15.2
+  },
+  "export": {
+    "opset": 17,
+    "dynamic_batch": true,
+    "simplified": true,
+    "parity_max_abs_diff": 1.1920928955078125e-7,
+    "parity_tolerance": 0.0001,
+    "parity_passed": true,
+    "exported_at": "2026-12-16T06:00:38+00:00",
+    "exporter": "export.export_to_onnx (torch.onnx + onnxsim)"
+  },
+  "license": "Model code BSD-3-Clause (torchvision); Kinetics-400 pre-training weights per torchvision. Dataset licences: see datasets/README.md",
+  "notes": "",
+  "embedding_tta": "none"
+}
