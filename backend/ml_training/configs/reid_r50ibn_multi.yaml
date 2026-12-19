@@ -1,0 +1,108 @@
+# Cross-camera person Re-ID on several datasets — ResNet50-IBN-a (ImageNet) + BNNeck, 512-D, 256x128, flip TTA.
+# Same model, input and ONNX contract as reid_osnet.yaml (cv_inference / core_api plug-and-play); only the data
+# differs. Training data: MSMT17 (half of its test identities; the copy has no train/ images), CUHK03 new-protocol
+# train (detected + labeled crops), Market-1501 train, a 10 % background-edited Market sample, CUHK-SYSU crops.
+# Benchmarks (identity-disjoint from training and validation, checked by id and by file bytes before training):
+#   msmt17           the other half of the MSMT17 test identities, official query / gallery lists (primary)
+#   cuhk03_detected  CUHK03 new protocol, detected crops (700 test identities)
+# Validation: 10 % of the real-image identities of msmt17 / cuhk03 / market1501 (never synthetic, never CUHK-SYSU).
+#   python -m training_scripts.train_reid_extractor --config configs/reid_r50ibn_multi.yaml
+#   python -m training_scripts.train_reid_extractor --config configs/reid_r50ibn_multi.yaml --resume experiments/runs/reid_r50ibn_multi/last.pt
+task: person_reid
+name: reid_r50ibn_multi
+project: experiments/runs
+exact_run_dir: true          # always experiments/runs/reid_r50ibn_multi (the watcher resumes its last.pt)
+seed: 42
+deterministic: false
+
+model:
+  backbone: resnet50_ibn_a
+  embed_dim: 512             # fixed by cv_inference / core_api (pgvector 512)
+  pretrained: true
+  pretrained_path: null
+  height: 256
+  width: 128
+
+data:
+  holdout_identity_fraction: 0.1
+  content_leakage_check: true      # byte-hash check of every test image against training + validation
+  test_sets: [msmt17, cuhk03_detected]
+  sources:
+    - name: msmt17
+      root: datasets/raw/MSMT17
+      layout: msmt17
+      skip_missing: true             # the copy holds ~94 % of the test images and no train/ images
+      drop_duplicate_images: true    # 265 crops are filed under 2+ people (dropped), 102 repeated under one (kept once)
+      test_identities_to_train: 0.5  # fixed half of the test identities train, the other half is the benchmark
+    - name: cuhk03_detected
+      root: datasets/raw/CUHK03
+      layout: cuhk03
+      variant: detected
+      namespace: cuhk03
+    - name: cuhk03_labeled
+      root: datasets/raw/CUHK03
+      layout: cuhk03
+      variant: labeled
+      namespace: cuhk03              # same people as the detected crops
+      train_only: true
+      exclude_test_identities_of: [cuhk03_detected]   # the labeled split trains person 2359, a detected-split test person
+    - name: market1501
+      root: datasets/raw/Market-1501
+      layout: market1501
+      train_only: true               # the copy's query / test images carry no labels; its train/ mixes official
+                                     # train and test-gallery people (Kaggle re-split): never benchmark Market-1501 test
+      namespace: market1501
+    - name: market1501_bgmod
+      root: datasets/raw/Market1501-BgMod
+      layout: market1501
+      train_only: true
+      namespace: market1501          # file names carry Market ids (data_utils/convert_bgmod_parquet.py)
+      synthetic: true                # never validation / test
+      holdout: false
+      subset_of: market1501
+    - name: cuhksysu
+      root: datasets/raw/CUHK-SYSU
+      layout: cuhksysu
+      train_only: true
+      holdout: false                 # 2-3 images per person, no real cameras: training only
+      min_images_per_id: 2
+
+sampler:
+  p: 16                       # identities per batch
+  k: 4                        # images per identity -> batch 64 (identities with < 4 images are sampled with replacement)
+
+augment:
+  cctv: true
+  random_erasing: 0.5
+
+train:
+  epochs: 40                  # ~900 PK batches per epoch (~14.6k identities / 16) -> ~36k steps
+  optimizer: adamw            # decoupled weight decay (Adam + L2 erased the collapsed 2026-12-17 run to zeros)
+  lr: 0.00035
+  weight_decay: 0.0005
+  warmup_epochs: 3
+  label_smoothing: 0.1
+  triplet_margin: 0.3
+  triplet_normalize: true     # triplet on L2-normalised features: shrinking every feature no longer lowers it
+  triplet_ramp_epochs: 3      # triplet weight 0 -> triplet_weight over the warm-up: CE + BNNeck learn first
+  triplet_weight: 1.0
+  center_weight: 0.0005
+  center_lr: 0.5
+  grad_clip: 5.0
+  collapse_guard:             # exit 3 (watcher halts) if, for 200 steps in a row, the embedding has collapsed
+    min_negative_distance: 0.001
+    min_feature_variance: 0.000001
+    patience_steps: 200
+  workers: 2                  # 14 GiB RAM, no swap, shared host
+  persistent_workers: false
+  device: auto
+  precision: auto
+  eval_every: 2
+  patience_evals: 5
+
+eval:
+  workers: 1
+  flip_tta: true
+  batch_size: 128
+  likely_precision: 0.95
+  uncertain_precision: 0.5

@@ -1,12 +1,33 @@
+import io
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
+from PIL import Image
 
 from data_utils.cctv_augment import CctvAugmentConfig, CctvClipAugmenter, cctv_image_transform
 from data_utils.common import split_items, stable_split
-from data_utils.reid_datasets import PKSampler, ReidDataset, holdout_identities, parse_cuhk03, parse_market1501, parse_msmt17, relabel, train_transform
+from data_utils.convert_bgmod_parquet import MappingError
+from data_utils.reid_datasets import (
+    PKSampler,
+    ReidDataset,
+    ReidFormatError,
+    ReidItem,
+    ReidSplits,
+    drop_duplicate_images,
+    holdout_identities,
+    move_test_identities_to_train,
+    parse_cuhk03,
+    parse_cuhksysu,
+    parse_market1501,
+    parse_msmt17,
+    parse_reid_dataset,
+    relabel,
+    train_transform,
+)
+from training_scripts.train_reid_extractor import LeakageError, check_content_leakage, gather_data
 from data_utils.video_clips import ClipDataset, ClipSpec, VideoClipReader, list_videos, make_balanced_sampler, split_counts
 from data_utils.weapon_dataset import (
     AnnotatedImage,
@@ -252,6 +273,211 @@ def test_msmt17_and_cuhk03_parsers(tmp_path: Path) -> None:
     splits = parse_cuhk03(tmp_path / "cuhk03-np")
     assert [(i.pid, i.camid) for i in splits.train] == [(1001, 0), (2001, 3)]  # pair 1 cam 1 → 0; pair 2 cam 2 → 3
     assert splits.query[0].pid == splits.gallery[0].pid == 3005
+
+
+def _write_image(path: Path, seed: int, size: tuple[int, int] = (64, 128)) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.random.default_rng(seed).integers(0, 255, (size[1], size[0], 3), dtype=np.uint8)).save(path)
+
+
+def test_partial_msmt17_cuhk03_json_cuhksysu_and_train_only_market(tmp_path: Path) -> None:
+    msmt = tmp_path / "msmt"
+    (msmt / "test" / "0002").mkdir(parents=True)
+    (msmt / "test" / "0002" / "0002_000_05_0303morning_0015_0.jpg").touch()
+    (msmt / "test" / "0002" / "0002_001_06_0303morning_0016_0_ex.jpg").touch()
+    (msmt / "list_train.txt").write_text("0001/0001_000_01_0303morning_0015_0.jpg 1\n")  # train/ images absent
+    (msmt / "list_val.txt").write_text("")
+    (msmt / "list_query.txt").write_text("0002/0002_000_05_0303morning_0015_0.jpg 2\n0002/0002_009_05_x_0_0.jpg 2\n")
+    (msmt / "list_gallery.txt").write_text("0002/0002_001_06_0303morning_0016_0_ex.jpg 2\n")
+    listed = parse_reid_dataset(msmt, "msmt17")  # without skip_missing, absent files stay listed (complete copies)
+    assert len(listed.train) == 1 and not listed.train[0].path.is_file()
+    with pytest.raises(ReidFormatError):
+        parse_msmt17(tmp_path / "nowhere")
+    partial = parse_msmt17(msmt, skip_missing=True)
+    assert partial.train == [] and len(partial.query) == 1 and partial.gallery[0].camid == 6
+    assert partial.missing == {"list_train.txt": 1, "list_query.txt": 1}
+
+    cuhk = tmp_path / "CUHK03"
+    for variant in ("detected", "labeled"):
+        for name in ("1_001_1_01.png", "1_001_2_06.png", "1_003_1_01.png", "1_003_2_06.png"):
+            (cuhk / f"images_{variant}").mkdir(parents=True, exist_ok=True)
+            (cuhk / f"images_{variant}" / name).touch()
+        split = {"train": [[f".\\data\\cuhk03\\images_{variant}\\1_001_1_01.png", 0, 1], [f".\\data\\cuhk03\\images_{variant}\\1_001_2_06.png", 0, 2]],
+                 "query": [[f".\\data\\cuhk03\\images_{variant}\\1_003_1_01.png", 3, 1]], "gallery": [[f".\\data\\cuhk03\\images_{variant}\\1_003_2_06.png", 3, 2]]}
+        (cuhk / f"splits_new_{variant}.json").write_text(json.dumps([split]))
+    detected, labeled = parse_cuhk03(cuhk, variant="detected"), parse_cuhk03(cuhk, variant="labeled")
+    assert [(i.pid, i.camid) for i in detected.train] == [(1001, 0), (1001, 1)] and detected.query[0].pid == 1003
+    assert {i.pid for i in labeled.train} == {i.pid for i in detected.train}  # same people, same ids
+    assert detected.train[0].path.parent.name == "images_detected"
+
+    sysu = tmp_path / "CUHK-SYSU" / "cropped_images"
+    sysu.mkdir(parents=True)
+    for name in ("p1_s10_1.jpg", "p1_s11_2.jpg", "p2_s12_1.jpg", "p3_s13_1.jpg", "p3_s14_2.jpg", "p3_s15_3.jpg"):
+        (sysu / name).touch()
+    crops = parse_cuhksysu(sysu.parent)
+    assert {i.pid for i in crops.train} == {1, 3} and crops.query == [] and crops.missing == {"identities_below_min_images": 1}
+    assert {i.camid for i in crops.train if i.pid == 3} == {13, 14, 15}
+
+    market = tmp_path / "Market-1501" / "bounding_box_train"
+    market.mkdir(parents=True)
+    (market / "0002_c1_016620005.jpg").touch()
+    only = parse_market1501(market.parent, train_only=True)
+    assert len(only.train) == 1 and only.train[0].camid == 1 and only.query == only.gallery == []
+
+
+def test_test_identity_split_and_source_aware_holdout() -> None:
+    query = [ReidItem(Path(f"q{p}.jpg"), p, 1) for p in range(40)]
+    gallery = [ReidItem(Path(f"g{p}_{n}.jpg"), p, 2) for p in range(40) for n in range(2)]
+    moved = move_test_identities_to_train(ReidSplits([], query, gallery), 0.5, seed=1, key="msmt17")
+    train_pids, test_pids = {i.pid for i in moved.train}, {i.pid for i in moved.query + moved.gallery}
+    assert train_pids and test_pids and train_pids.isdisjoint(test_pids) and train_pids | test_pids == set(range(40))
+    assert move_test_identities_to_train(ReidSplits([], query, gallery), 0.5, seed=1, key="msmt17").train == moved.train
+    items = []
+    for pid in range(60):
+        items += [ReidItem(Path(f"real{pid}_c{c}.jpg"), pid, c, source="market") for c in (1, 2)]
+        items += [ReidItem(Path(f"bg{pid}.png"), pid, 1, source="bgmod", synthetic=True)]
+    items += [ReidItem(Path(f"sysu{pid}_{n}.jpg"), 1000 + pid, 7, source="sysu") for pid in range(60) for n in range(2)]
+    kept, val_q, val_g = holdout_identities(items, 0.3, seed=0, val_sources=["market"])
+    held = {i.pid for i in val_q + val_g}
+    assert held and all(i.source == "market" and not i.synthetic for i in val_q + val_g)
+    assert held.isdisjoint({i.pid for i in kept})  # the synthetic copies of a held-out person left training too
+    assert all(i.pid < 1000 for i in val_q + val_g)  # CUHK-SYSU-like source never held out
+
+
+def test_drop_duplicate_images_removes_ambiguous_crops(tmp_path: Path) -> None:
+    for name, seed in (("a.jpg", 1), ("b.jpg", 1), ("c.jpg", 2), ("d.jpg", 2), ("e.jpg", 3), ("f.jpg", 4)):
+        _write_image(tmp_path / name, seed)
+    item = lambda name, pid: ReidItem(tmp_path / name, pid, 1)  # noqa: E731
+    splits = ReidSplits(train=[item("a.jpg", 1)], query=[item("c.jpg", 5), item("e.jpg", 6)], gallery=[item("b.jpg", 2), item("d.jpg", 5), item("f.jpg", 6)])
+    cache = tmp_path / "cache.json"
+    clean, report = drop_duplicate_images(splits, cache_path=cache)
+    assert report == {"duplicate_groups": 2, "cross_identity_groups": 1, "dropped_cross_identity": 2, "dropped_same_identity": 1}
+    assert clean.train == [] and [i.path.name for i in clean.gallery] == ["d.jpg", "f.jpg"] and [i.path.name for i in clean.query] == ["e.jpg"]
+    assert cache.is_file() and drop_duplicate_images(splits, cache_path=cache)[1] == report  # cached digests give the same answer
+
+
+def _sources_config(root: Path, **overrides: object) -> dict:
+    sources = [
+        {"name": "msmt17", "root": str(root / "MSMT17"), "layout": "msmt17", "skip_missing": True, "test_identities_to_train": 0.5},
+        {"name": "market1501", "root": str(root / "Market-1501"), "layout": "market1501", "train_only": True, "namespace": "market1501"},
+        {"name": "market1501_bgmod", "root": str(root / "BgMod"), "layout": "market1501", "train_only": True, "namespace": "market1501", "synthetic": True, "holdout": False, "subset_of": "market1501"},
+        {"name": "cuhksysu", "root": str(root / "CUHK-SYSU"), "layout": "cuhksysu", "train_only": True, "holdout": False},
+    ]
+    return {"seed": 3, "data": {"holdout_identity_fraction": 0.3, "test_sets": ["msmt17"], "sources": sources, **overrides}}
+
+
+def _make_sources(root: Path) -> None:
+    lines_q, lines_g = [], []
+    for pid in range(30):
+        for n, cam in enumerate((1, 2, 3)):
+            name = f"{pid:04d}/{pid:04d}_{n:03d}_{cam:02d}_0303morning_0001_0.jpg"
+            _write_image(root / "MSMT17" / "test" / name, seed=pid * 10 + n)
+            (lines_q if n == 0 else lines_g).append(f"{name} {pid}")
+    (root / "MSMT17" / "list_train.txt").write_text("")
+    (root / "MSMT17" / "list_query.txt").write_text("\n".join(lines_q))
+    (root / "MSMT17" / "list_gallery.txt").write_text("\n".join(lines_g))
+    for pid in range(2, 42, 2):
+        for cam in (1, 2):
+            _write_image(root / "Market-1501" / "bounding_box_train" / f"{pid:04d}_c{cam}_00{pid}.jpg", seed=1000 + pid * 3 + cam)
+        _write_image(root / "BgMod" / "bounding_box_train" / f"{pid:04d}_c1_bgmod_{pid}.png", seed=5000 + pid)
+    for pid in range(1, 21):
+        for n in (1, 2):
+            _write_image(root / "CUHK-SYSU" / "cropped_images" / f"p{pid}_s{pid * 10 + n}_{n}.jpg", seed=9000 + pid * 3 + n)
+
+
+def test_gather_sources_enforces_the_leakage_guards(tmp_path: Path) -> None:
+    _make_sources(tmp_path)
+    train, val_q, val_g, tests, info = gather_data(_sources_config(tmp_path))
+    val = val_q + val_g
+    assert list(tests) == ["msmt17"] and tests["msmt17"]["query"] and tests["msmt17"]["gallery"]
+    assert val and all(i.source in ("msmt17", "market1501") and not i.synthetic for i in val)
+    test_pids = {i.pid for i in tests["msmt17"]["query"] + tests["msmt17"]["gallery"]}
+    assert test_pids.isdisjoint({i.pid for i in train}) and test_pids.isdisjoint({i.pid for i in val})
+    market_ids = {i.pid for i in train + val if i.source == "market1501"}
+    assert {i.pid for i in train if i.source == "market1501_bgmod"} <= market_ids  # shared namespace
+    assert not ({i.pid for i in val} & {i.pid for i in train if i.source == "market1501_bgmod"})  # held-out copies dropped
+    assert info["sources"]["cuhksysu"]["in_validation"] is False and info["sources"]["market1501_bgmod"]["synthetic"] is True
+    assert check_content_leakage(train, val, tests)["shared"] == 0
+
+    # A training source that shares a namespace with a test source drops that source's test people when told to.
+    config = _sources_config(tmp_path)
+    test_pid_names = sorted({i.path.parent.name for i in tests["msmt17"]["query"]})
+    extra = tmp_path / "MSMT17_copy"
+    for folder in test_pid_names[:2]:
+        for image in (tmp_path / "MSMT17" / "test" / folder).iterdir():
+            (extra / "test" / folder).mkdir(parents=True, exist_ok=True)
+            (extra / "test" / folder / image.name).write_bytes(image.read_bytes()[:-1] + b"\x00")
+    lines = [f"{folder}/{image.name} {int(folder)}" for folder in test_pid_names[:2] for image in sorted((extra / "test" / folder).iterdir())]
+    for name in ("list_query.txt", "list_val.txt", "list_gallery.txt"):
+        (extra / name).write_text("")
+    (extra / "list_train.txt").write_text("\n".join(lines))
+    (extra / "train").symlink_to(extra / "test")
+    copy = {"name": "msmt17_copy", "root": str(extra), "layout": "msmt17", "namespace": "msmt17", "train_only": True}
+    with pytest.raises(LeakageError):
+        gather_data({**config, "data": {**config["data"], "sources": config["data"]["sources"] + [copy]}})
+    copy["exclude_test_identities_of"] = ["msmt17"]
+    _, _, _, _, guarded = gather_data({**config, "data": {**config["data"], "sources": config["data"]["sources"] + [copy]}})
+    assert guarded["sources"]["msmt17_copy"]["excluded_test_identities"] == 2 and guarded["sources"]["msmt17_copy"]["train_images"] == 0
+
+    # A byte-identical copy of a test image on the training side is refused.
+    leaked = tests["msmt17"]["gallery"][0].path
+    (tmp_path / "CUHK-SYSU" / "cropped_images" / "p99_s1_1.jpg").write_bytes(leaked.read_bytes())
+    (tmp_path / "CUHK-SYSU" / "cropped_images" / "p99_s2_2.jpg").write_bytes(b"other")
+    train, val_q, val_g, tests, _ = gather_data(_sources_config(tmp_path))
+    with pytest.raises(LeakageError):
+        check_content_leakage(train, val_q + val_g, tests)
+
+    # A synthetic identity that is not a Market identity is refused.
+    _write_image(tmp_path / "BgMod" / "bounding_box_train" / "0777_c1_bgmod_1.png", seed=1)
+    with pytest.raises(LeakageError):
+        gather_data(_sources_config(tmp_path))
+
+
+def test_bgmod_converter_restores_market_ids_from_pixels(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from data_utils.convert_bgmod_parquet import convert
+
+    market, rng = tmp_path / "market", np.random.default_rng(0)
+    originals = {}
+    for market_pid in (2, 7, 11):
+        for cam in (1, 2):
+            for n in range(2):
+                path = market / f"{market_pid:04d}_c{cam}_{n:09d}.jpg"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(rng.integers(0, 255, (128, 64, 3), dtype=np.uint8)).save(path, quality=95)
+                originals[(market_pid, cam, n)] = np.asarray(Image.open(path).convert("RGB"))  # decoded pixels
+
+    def edited(array: np.ndarray, colour: int) -> bytes:
+        out = array.copy()
+        mask = np.ones(out.shape[:2], bool)
+        mask[20:108, 12:52] = False  # the "person" keeps its pixels
+        out[mask] = colour
+        buffer = io.BytesIO()
+        Image.fromarray(out).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    renumber = {11: 0, 2: 1, 7: 2}  # the release renumbers people (not in id order)
+    rows = [{"image": {"bytes": edited(a, c), "path": None}, "pid": renumber[p], "camid": cam - 1} for (p, cam, n), a in originals.items() for c in (0, 128, 255)]
+    data = tmp_path / "data"
+    data.mkdir()
+    pq.write_table(pa.Table.from_pylist(rows), data / "bounding_box_train-00000-of-00001.parquet", row_group_size=7)
+    other = [{"image": {"bytes": edited(rng.integers(0, 255, (128, 64, 3), dtype=np.uint8), 0), "path": None}, "pid": 0, "camid": 0} for _ in range(4)]
+    pq.write_table(pa.Table.from_pylist(other), data / "query-00000-of-00001.parquet", row_group_size=1)
+
+    report = convert(data, market, tmp_path / "out", fraction=0.5, seed=0, votes=3, probe=4)
+    assert report["mapping"] == {"0": 11, "1": 2, "2": 7} and report["unmapped_identities"] == 0
+    assert report["test_probe"] == {"probed": 4, "confident_matches": 0, "max_score": report["test_probe"]["max_score"]}
+    written = sorted((tmp_path / "out" / "bounding_box_train").iterdir())
+    assert written and len(written) == report["written_images"]
+    assert {int(p.name[:4]) for p in written} <= {2, 7, 11} and all(p.suffix == ".png" for p in written)
+    assert convert(data, market, tmp_path / "out", fraction=0.5, seed=0, votes=3, probe=4)["finished_at"] == report["finished_at"]  # idempotent
+
+    # Market's test people in the training copy are refused by the probe.
+    pq.write_table(pa.Table.from_pylist([{"image": {"bytes": edited(originals[(2, 1, 0)], 0), "path": None}, "pid": 0, "camid": 0}]), data / "query-00000-of-00001.parquet")
+    with pytest.raises(MappingError):
+        convert(data, market, tmp_path / "out2", fraction=0.5, seed=0, votes=3, probe=4)
 
 
 def test_pk_sampler_and_train_transform(market_dataset: Path) -> None:
