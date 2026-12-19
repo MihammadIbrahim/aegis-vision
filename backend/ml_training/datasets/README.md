@@ -47,6 +47,33 @@ Validation uses `holdout_identity_fraction` of the training identities (query = 
 identity and camera, gallery = the rest), so the published test set is never used for model
 selection or band calibration.
 
+### Multi-dataset Re-ID (`configs/reid_r50ibn_multi.yaml`, `data.sources`)
+
+Same model and ONNX contract as `reid_osnet.yaml` (ResNet50-IBN-a, 512-D, 256×128, flip TTA); more data. The
+layouts below are the copies on the project's Drive backup, extracted under `raw/`:
+
+| Folder under `raw/` | Layout read | Use |
+|---|---|---|
+| `MSMT17/` | `test/<pid>/*.jpg` + `list_{train,val,query,gallery}.txt` (`skip_missing: true`: this copy has no `train/` images and ~94 % of `test/`) | `test_identities_to_train: 0.5`: a fixed half of the test identities trains, the other half is the **primary benchmark** (official query / gallery lists). `_ex` images are listed frames, not duplicates. |
+| `CUHK03/` | `images_{detected,labeled}/` + `splits_new_{detected,labeled}.json` (torchreid release) | new-protocol train (767 ids, detected + labeled share ids); detected test (700 ids) = **second benchmark** |
+| `Market-1501/bounding_box_train/` | Market names `0002_c1_016620005.jpg` | training only (the copy's query / test images are unlabelled) |
+| `Market1501-BgMod/bounding_box_train/` | written by `python -m data_utils.convert_bgmod_parquet` from the Hugging Face parquet | 10 % sample, `synthetic: true` |
+| `CUHK-SYSU/cropped_images/` | `p<pid>_s<scene>_<n>.jpg` | training only, never validation (2–3 images per person, no cameras) |
+
+**Market1501-Background-Modified** renumbers people per split and drops the file names, so the converter restores
+the Market id from the pixels (an edited crop keeps the person's pixels) by majority vote over several crops per
+person; uncertain people are left out. Guards: train split only; Market ids in the file names (`namespace:
+market1501`, so a held-out Market person loses its edited copies too); mapped ids ⊆ Market training ids and
+none of the parquet's query / gallery crops matches a Market training crop; `synthetic: true`, `holdout: false`,
+`subset_of: market1501`. `conversion_report.json` lists every decision. With the Drive copy, 381 of 751 people map (7,323 images); the
+other 370 are official-train people absent from `Market-1501/bounding_box_train`, which turned out to be a re-split
+holding ~370 official *test-gallery* people (probe: 223 of 580 gallery crops pixel-identical): the converter ran with
+`--probe-policy report`, and Market-1501 test must never be used as a benchmark with this copy (it is not one).
+
+Before training, `train_reid_extractor` refuses (`LeakageError`) any test identity seen in training or validation,
+any synthetic image in validation / test, and any test image byte-identical to a training or validation image
+(`leakage_report.json` in the run folder).
+
 ## Person detection candidate (`configs/human_yolo.yaml`)
 
 | Dataset | Layout | Notes |
