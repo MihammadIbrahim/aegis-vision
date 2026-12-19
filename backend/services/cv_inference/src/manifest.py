@@ -158,7 +158,10 @@ def load_model(manifest_path: Path | str, *, expected_task: Task, device: Device
         raise ModelLoadError(f"Model inputs {[n for n, _ in inputs]} do not match the manifest ({manifest.input.name}).")
     actual = list(inputs[0][1])
     expected = list(manifest.input.shape)
+    # A symbolic model axis (ONNX Runtime reports it as a name or None) accepts the manifest's fixed size: the
+    # ultralytics exporter's ``dynamic=True`` makes height and width symbolic as well as batch. Only two different
+    # fixed sizes are a mismatch.
     for a, e in zip(actual[1:], expected[1:], strict=True):
-        if isinstance(e, int) and a != e:
+        if isinstance(e, int) and isinstance(a, int) and a != e:
             raise ModelLoadError(f"Model input shape {actual} does not match the manifest {expected}.")
     return manifest, adapter
