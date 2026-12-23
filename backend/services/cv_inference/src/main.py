@@ -62,7 +62,7 @@ from src.reid.reid_extractor import (
     ReIdObservationSink,
     ReIdTrackObserver,
 )
-from src.rules import EventRules
+from src.rules import EventRules, PersonGate
 from src.runtime import (
     AiConfigWatcher,
     CameraSettingsApplier,
@@ -122,6 +122,41 @@ def rule_thresholds(detector: Detector) -> dict[str, float]:
     return found
 
 
+def rule_min_consecutive(detector: Detector) -> dict[str, int]:
+    """Labels whose model confirms its own results (the hardened fight adapter's K-of-N vote): the rules then need
+    only one qualifying observation instead of ``CV_MIN_CONSECUTIVE_FRAMES``."""
+    found: dict[str, int] = {}
+    for part in getattr(detector, "detectors", None) or [detector]:
+        found.update(getattr(part, "rule_min_consecutive", None) or {})
+    return found
+
+
+def fight_adapter(detector: Detector) -> TemporalDetectorAdapter | None:
+    return next(
+        (p for p in getattr(detector, "detectors", None) or [detector] if isinstance(p, TemporalDetectorAdapter)), None
+    )
+
+
+def fight_person_gate(settings: PipelineSettings, detector: Detector) -> PersonGate | None:
+    """The fight person gate when a fight model and a person detector are both loaded. Without a person detector
+    the gate could only block every fight: it is left out, loudly."""
+    if fight_adapter(detector) is None:
+        return None
+    gate = settings.fight_person_gate()
+    if gate is None:
+        log.warning("fight person gate disabled (CV_FIGHT_MIN_PERSONS=0, CV_FIGHT_REQUIRE_PROXIMITY=false)")
+        return None
+    parts = getattr(detector, "detectors", None) or [detector]
+    if not any("person" in part.info.labels for part in parts):
+        log.warning(
+            "fight person gate NOT applied: no person detector is loaded (CV_ENABLE_HUMAN_TRACKING=false); fight "
+            "alerts rely on the clip model alone",
+            extra={"cv_event": "fight_person_gate_unavailable"},
+        )
+        return None
+    return gate
+
+
 def model_versions(detector: Detector) -> dict[str, str]:
     """Label → ``<name>-<version>`` of the loaded model producing it, sent with each event for offline review
     (decision D-032). A restricted-area event is an UNKNOWN face on a detected person: it carries the person model."""
@@ -171,6 +206,7 @@ def build_auto_detector(settings: PipelineSettings) -> Detector:
                 infer_every=settings.fight_infer_every,
                 min_report_probability=settings.fight_min_report_probability,
                 sample_fps=settings.sample_fps,
+                **settings.fight_adapter_kwargs(),
             )
         )
     if not parts:
@@ -366,8 +402,18 @@ def main(argv: list[str] | None = None) -> int:
     tracker = build_tracker(settings, detector)
     # Calibrated model thresholds, then explicit CV_CLASS_THRESHOLDS; the camera's settings (confidence threshold for
     # uncalibrated labels, cooldown, frames per second) are applied now and whenever they change.
-    base = settings.rule_config(calibrated=rule_thresholds(models))
-    rules = EventRules(base, model_name=detector.info.name, model_versions=model_versions(models))
+    base = settings.rule_config(
+        calibrated=rule_thresholds(models),
+        min_consecutive_by_label=rule_min_consecutive(models),
+        person_gate=fight_person_gate(settings, models),
+    )
+    rules = EventRules(
+        base,
+        model_name=detector.info.name,
+        model_versions=model_versions(models),
+        persons_available=detector.persons_detected if isinstance(detector, GatedDetector) else None,
+    )
+    fight = fight_adapter(models)
     snapshots: SnapshotCapturer | None = None
     if args.storage_root is not None and watcher is not None:
         config_watcher = watcher
@@ -384,9 +430,24 @@ def main(argv: list[str] | None = None) -> int:
         )
     if watcher is not None:
         watcher.on_change(
-            CameraSettingsApplier(rules, base, backend_dedup_seconds=settings.backend_dedup_seconds, source=source)
+            CameraSettingsApplier(
+                rules,
+                base,
+                backend_dedup_seconds=settings.backend_dedup_seconds,
+                source=source,
+                fight_target_fps=fight.classifier.target_fps if fight is not None else None,
+            )
         )
     log.info("rule thresholds: %s (default %.2f)", rules.config.thresholds, rules.config.default_threshold)
+    if fight is not None:
+        log.info(
+            "fight hardening: confirm %d of %d clips, exit at %.2f x threshold, quality guard %s, person gate %s",
+            fight.confirm_k,
+            fight.confirm_n,
+            fight.exit_threshold_ratio,
+            "on" if fight.quality_guard is not None else "off",
+            rules.config.person_gate or "off",
+        )
     try:
         report = Pipeline(
             source, detector, tracker, rules, sink, observers=observers, annotator=recognizer, snapshots=snapshots

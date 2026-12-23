@@ -189,16 +189,26 @@ class CameraSettingsApplier:
       and explicit ``CV_CLASS_THRESHOLDS`` stay in ``base.thresholds`` and win.
     * ``detection_cooldown_seconds`` → the rules' cooldown, kept below the Core API's alert de-duplication window
       (``CV_BACKEND_DEDUP_SECONDS``) so a continuing event never opens a second alert.
-    * ``frame_sample_fps`` → the frame source's sampling rate (``set_sample_fps``).
+    * ``frame_sample_fps`` → the frame source's sampling rate (``set_sample_fps``). Below the fight model's
+      training rate (``fight_target_fps``, the manifest's 5 fps) on a camera that runs fight detection, a structured
+      warning is logged: clips then repeat frames and the model sees slower motion than it was trained on.
     """
 
     def __init__(
-        self, rules: EventRules, base: RuleConfig, *, backend_dedup_seconds: float, source: object | None = None
+        self,
+        rules: EventRules,
+        base: RuleConfig,
+        *,
+        backend_dedup_seconds: float,
+        source: object | None = None,
+        fight_target_fps: float | None = None,
     ) -> None:
         self.rules = rules
         self.base = base
         self.dedup = backend_dedup_seconds
         self.source = source
+        self.fight_target_fps = fight_target_fps
+        self.fps_warnings = 0
 
     def __call__(self, config: CameraConfig) -> None:
         default = self.base.default_threshold
@@ -223,6 +233,28 @@ class CameraSettingsApplier:
         setter = getattr(self.source, "set_sample_fps", None)
         if config.frame_sample_fps and callable(setter):
             setter(config.frame_sample_fps)
+        self._check_fight_fps(config)
+
+    def _check_fight_fps(self, config: CameraConfig) -> None:
+        fps, target = config.frame_sample_fps, self.fight_target_fps
+        if not fps or not target or fps >= target or "fight_detection" not in config.modules:
+            return
+        self.fps_warnings += 1
+        logger.warning(
+            "fight_sample_fps_below_model_rate: camera frame_sample_fps=%.2f is below the fight model's "
+            "target_fps=%.2f; clips repeat frames and fight scores are unreliable; raise the camera's "
+            "frame sample rate to at least %.0f fps",
+            fps,
+            target,
+            target,
+            extra={
+                "cv_event": "fight_sample_fps_below_model_rate",
+                "frame_sample_fps": fps,
+                "fight_target_fps": target,
+                "organization_id": str(config.organization_id),
+                "campus_id": str(config.campus_id),
+            },
+        )
 
 
 class GatedDetector:
@@ -238,6 +270,12 @@ class GatedDetector:
         self._served = [modules_served(part) for part in self._parts]
         self._idle = [False] * len(self._parts)
         self.skipped = [0] * len(self._parts)  # frames each model did not run (tests, diagnostics)
+        self._person_parts = [i for i, part in enumerate(self._parts) if "person" in part.info.labels]
+
+    def persons_detected(self, camera_id: object = None) -> bool:
+        """Did a person detector run on the last frame? (The rules' fight person gate cannot judge otherwise.)
+        One watcher serves one camera, so ``camera_id`` is accepted for the rules' callback and not needed."""
+        return any(not self._idle[i] for i in self._person_parts)
 
     def _keeps(self, label: str) -> bool:
         module = module_of(label)
