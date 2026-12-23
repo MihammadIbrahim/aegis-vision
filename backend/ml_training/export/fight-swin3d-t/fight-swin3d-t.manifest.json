@@ -52,7 +52,7 @@
     "violence"
   ],
   "thresholds": {
-    "violence_probability": 0.09268777817487717
+    "violence_probability": 0.937
   },
   "dataset": {
     "sources": [

@@ -24,6 +24,17 @@ Module switches (``--detector auto`` builds the pipeline from them):
     CV_ENABLE_HUMAN_TRACKING         person detection + tracking (default true; required by Re-ID)
     CV_ENABLE_WEAPON_DETECTION       weapon detector (CV_WEAPON_MANIFEST, CV_WEAPON_DEFAULT_THRESHOLD, CV_WEAPON_NMS_IOU)
     CV_ENABLE_FIGHT_DETECTION        clip classifier (CV_FIGHT_MANIFEST, CV_FIGHT_INFER_EVERY, CV_FIGHT_MIN_REPORT_PROBABILITY)
+                                     false-alarm hardening, on by default when fight detection runs:
+      CV_FIGHT_MIN_PERSONS           persons needed in the scene for a fight alert (2; 0 = no count check)
+      CV_FIGHT_REQUIRE_PROXIMITY     two of them close together or overlapping (true)
+      CV_FIGHT_MAX_PAIR_DISTANCE_RATIO   "close": centre distance / frame diagonal (0.35)
+      CV_FIGHT_PERSON_MEMORY_SECONDS person evidence kept this long, so a flickering box is tolerated (4.0)
+                                     (the person gate needs CV_ENABLE_HUMAN_TRACKING; without it, or on a camera
+                                     where human detection is off, fight alerts are let through with a warning)
+      CV_FIGHT_CONFIRM_K / _N        an episode needs K of the last N clip inferences over the threshold (3 / 4)
+      CV_FIGHT_EXIT_THRESHOLD_RATIO  an active episode continues while the score stays >= threshold x ratio (0.80)
+      CV_FIGHT_QUALITY_GUARD_ENABLED skip dark / blank / frozen clips (true): CV_FIGHT_QUALITY_MIN_LUMA (12),
+                                     CV_FIGHT_QUALITY_MIN_STD (4.0), CV_FIGHT_QUALITY_MIN_MOTION (0.5)
     CV_ENABLE_REID                   cross-camera Re-ID observer (CV_REID_MANIFEST, CV_REID_WINDOW_SECONDS, CV_REID_EVERY_N_FRAMES,
                                      CV_REID_LIKELY_THRESHOLD / CV_REID_UNCERTAIN_THRESHOLD override the manifest's calibrated bands,
                                      CV_REID_OBSERVATIONS_PATH: JSONL file for the observations when CV_REID_SINK=file)
@@ -55,7 +66,7 @@ import yaml
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from src.rules import RuleConfig
+from src.rules import PersonGate, RuleConfig
 from src.schemas import AlertType
 
 
@@ -118,6 +129,17 @@ class PipelineSettings(BaseSettings):
     fight_manifest: Path = Path("weights/fight-swin3d-t.manifest.json")
     fight_infer_every: int = Field(default=4, ge=1, le=64)
     fight_min_report_probability: float = Field(default=0.05, ge=0, le=1)
+    fight_min_persons: int = Field(default=2, ge=0, le=50)
+    fight_require_proximity: bool = True
+    fight_max_pair_distance_ratio: float = Field(default=0.35, gt=0, le=1.5)
+    fight_person_memory_seconds: float = Field(default=4.0, ge=0, le=60)
+    fight_confirm_k: int = Field(default=3, ge=1, le=32)
+    fight_confirm_n: int = Field(default=4, ge=1, le=32)
+    fight_exit_threshold_ratio: float = Field(default=0.80, gt=0, le=1)
+    fight_quality_guard_enabled: bool = True
+    fight_quality_min_luma: float = Field(default=12.0, ge=0, le=255)
+    fight_quality_min_std: float = Field(default=4.0, ge=0, le=128)
+    fight_quality_min_motion: float = Field(default=0.5, ge=0, le=255)
     enable_reid: bool = False
     reid_manifest: Path = Path("weights/reid-r50ibn.manifest.json")
     reid_window_seconds: float = Field(default=600.0, gt=0)
@@ -183,6 +205,43 @@ class PipelineSettings(BaseSettings):
         }
 
     @model_validator(mode="after")
+    def _fight_vote_in_order(self) -> PipelineSettings:
+        if self.fight_confirm_k > self.fight_confirm_n:
+            raise ValueError("CV_FIGHT_CONFIRM_K must not exceed CV_FIGHT_CONFIRM_N.")
+        return self
+
+    def fight_adapter_kwargs(self) -> dict[str, Any]:
+        """``TemporalDetectorAdapter`` hardening arguments from the CV_FIGHT_* settings."""
+        from src.detectors.fight_detector import ClipQualityGuard
+
+        guard = (
+            ClipQualityGuard(
+                min_mean_luma=self.fight_quality_min_luma,
+                min_std=self.fight_quality_min_std,
+                min_motion=self.fight_quality_min_motion,
+            )
+            if self.fight_quality_guard_enabled
+            else None
+        )
+        return {
+            "confirm_k": self.fight_confirm_k,
+            "confirm_n": self.fight_confirm_n,
+            "exit_threshold_ratio": self.fight_exit_threshold_ratio,
+            "quality_guard": guard,
+        }
+
+    def fight_person_gate(self) -> PersonGate | None:
+        """The rules' fight person gate, or None when CV_FIGHT_MIN_PERSONS=0 and CV_FIGHT_REQUIRE_PROXIMITY=false."""
+        if self.fight_min_persons <= 0 and not self.fight_require_proximity:
+            return None
+        return PersonGate(
+            min_persons=self.fight_min_persons,
+            require_proximity=self.fight_require_proximity,
+            max_pair_distance_ratio=self.fight_max_pair_distance_ratio,
+            memory_seconds=self.fight_person_memory_seconds,
+        )
+
+    @model_validator(mode="after")
     def _recognition_needs_tracking(self) -> PipelineSettings:
         if self.enable_face_recognition and not self.enable_human_tracking:
             raise ValueError("CV_ENABLE_FACE_RECOGNITION needs CV_ENABLE_HUMAN_TRACKING: faces come from person boxes.")
@@ -219,9 +278,17 @@ class PipelineSettings(BaseSettings):
             names.append("face_recognition")
         return names
 
-    def rule_config(self, calibrated: dict[str, float] | None = None) -> RuleConfig:
+    def rule_config(
+        self,
+        calibrated: dict[str, float] | None = None,
+        *,
+        min_consecutive_by_label: dict[str, int] | None = None,
+        person_gate: PersonGate | None = None,
+    ) -> RuleConfig:
         """``calibrated``: the loaded models' thresholds (manifests); explicit ``CV_CLASS_THRESHOLDS`` win over them,
-        ``CV_DEFAULT_THRESHOLD`` (or the camera's confidence threshold) applies to the other labels."""
+        ``CV_DEFAULT_THRESHOLD`` (or the camera's confidence threshold) applies to the other labels.
+        ``min_consecutive_by_label`` (models that confirm by themselves) and ``person_gate`` (fights) are set by
+        ``main.py``; left out, the rules behave as before."""
         return RuleConfig(
             class_map=dict(self.class_map),
             thresholds={**(calibrated or {}), **self.class_thresholds},
@@ -229,4 +296,6 @@ class PipelineSettings(BaseSettings):
             min_consecutive_frames=self.min_consecutive_frames,
             cooldown_seconds=self.cooldown_seconds,
             reset_after_missing_frames=self.reset_after_missing_frames,
+            min_consecutive_by_label=dict(min_consecutive_by_label or {}),
+            person_gate=person_gate,
         )

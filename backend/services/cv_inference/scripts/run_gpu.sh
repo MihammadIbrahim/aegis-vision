@@ -14,6 +14,9 @@
 #   CV_CUDNN_LIB    a cuDNN library folder to use instead of searching the interpreter's site-packages.
 #   CV_GPU_PREFLIGHT=0  skip the preflight (not recommended: without it a missing cuDNN makes ONNX Runtime fall back
 #                   to the CPU with only a log line, while the service believes it runs on CUDA).
+#   CV_ENABLE_FIGHT_DETECTION  passed through unchanged to src.main, like every other CV_* variable (unset: the
+#                   settings' default, false). With it on, the CV_FIGHT_* hardening settings (person gate, K-of-N
+#                   confirmation, quality guard; see src/config.py) apply. Human detection and Re-ID are unaffected.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # backend/services/cv_inference
@@ -99,6 +102,7 @@ PY
   ) || die "preflight failed (see above); nothing started" $?
 fi
 
+echo "run_gpu.sh: CV_ENABLE_FIGHT_DETECTION=${CV_ENABLE_FIGHT_DETECTION:-<unset: settings default, off>}" >&2
 if [[ "${1:-}" == "--check" ]]; then
   exit 0
 fi
